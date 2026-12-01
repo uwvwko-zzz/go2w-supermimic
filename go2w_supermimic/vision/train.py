@@ -288,6 +288,7 @@ def main():
       from go2w_supermimic.core.terrain import TerrainField, TerrainBridge
       field = TerrainField.from_env(env)
       field.camera = env._go2w_depth_renderer
+      field.platform_origins = env.scene.terrain.terrain_origins[:, 3]
       from .bridge import VisionBridge
       bridge = VisionBridge(env, field)
       env._go2w_posture_bridge = bridge
@@ -398,16 +399,19 @@ def main():
               course_data.update(collision=env._nonwheel_hit[:,None].float(),
                                  collision_valid=label_valid[:,None].float())
               nonwheel_terminations += int((env._nonwheel_hit & label_valid).sum())
+            endpoint_contacts = bridge.contacts() if contact_targets else None
             if args.terrain_revision >= 5:
               new_pose = bridge.pose()
               ground_rise = field.sample(new_pose[:,:2]) - field.sample(pose[:,:2])
               forward_motion = (delta[:,:2] * command[:,:2]).sum(-1) > 0
               offset = bridge.robot.data.root_link_pos_w - course_origins
-              from go2w_supermimic.vision.curriculum import stair_pass
+              from .curriculum import PLATFORM_DOWN, platform_descent_pass, stair_pass
               reached = stair_pass(offset, bridge.robot.data.projected_gravity_b, course_levels, course_types == 1)
-              from .terrain import PLATFORM_HEIGHTS
-              platform_height = offset.new_tensor(PLATFORM_HEIGHTS)[course_levels]
-              platform_top = ((offset[:,0].abs() > 2.3) & (offset[:,1].abs() < 2.5)
+              from .config import VISION_PLATFORM_HEIGHTS
+              platform_height = offset.new_tensor(VISION_PLATFORM_HEIGHTS)[course_levels]
+              from .rewards import straight_traversal
+              platform_top = ((offset[:,0] * command[:,0].sign() > 2.3)
+                              & straight_traversal(command) & (new_pose[:,2].cos() > .5) & (offset[:,1].abs() < 2.5)
                               & (offset[:,2] > platform_height + .20)
                               & (offset[:,2] < platform_height + .60)
                               & (bridge.robot.data.projected_gravity_b[:,:2].norm(dim=-1) < .4))
@@ -416,12 +420,22 @@ def main():
               threshold = torch.where(course_types == 3, 2.3, 2.8)
               crossing = (pose[:,0] - course_origins[:,0]).abs() <= threshold
               useful = (ground_rise > .005) & forward_motion & valid
+              axle_contact = (endpoint_contacts[:, :2].bool().any(-1)
+                              & endpoint_contacts[:, 2:4].bool().any(-1))
+              descended = platform_descent_pass(
+                offset, bridge.robot.data.projected_gravity_b, new_pose[:, 2],
+                platform_height, command, axle_contact, bridge.robot.data.root_link_lin_vel_w[:, 0]
+              )
+              descent_tile = course_types == PLATFORM_DOWN
+              drop = (ground_rise < -.005) & forward_motion & valid
+              useful = torch.where(descent_tile, drop, useful)
+              success = torch.where(descent_tile, descended, reached & crossing) & valid
               course_data['course'] = torch.stack((course_types.float(), course_levels.float(),
-                                                   useful.float(), (reached & crossing & valid).float()), -1)
+                                                   useful.float(), success.float()), -1)
             replay.add(state=state, action=action, previous=previous, context=context,
                        next=nxt, pose=delta, valid=valid[:, None], history=history,
                        command=command, bias=bias, **({"world_pose": pose} if args.terrain else {}),
-                       **({"next_contacts":bridge.contacts()} if contact_targets else {}), **course_data, **camera_data)
+                       **({"next_contacts":endpoint_contacts} if contact_targets else {}), **course_data, **camera_data)
             if valid.any():
               model_context = context if field is None else torch.cat((context, field.scan(state, pose)), -1)
               learner.model.update_stats(state[valid], action[valid], previous[valid], model_context[valid],

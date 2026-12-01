@@ -17,18 +17,18 @@ class RandomizationConfig:
   push_force_n: tuple = (-35.,35.)
   push_cooldown_steps: tuple = (250,500)
   push_duration_steps: tuple = (5,10)
-  camera_translation_m: float = .01
-  camera_rotation_deg: float = 3.
-  camera_fovy_delta_deg: float = 5.
-  focal_scale: tuple = (.95,1.05)
-  principal_point_px: float = 1.
-  camera_period_steps: tuple = (2,5)
-  camera_latency_steps: tuple = (0,2)
-  frame_drop: float = .05
-  blur_sigma: tuple = (.2,.8)
-  edge_dropout: float = .25
-  range_noise_quadratic: float = .003
-  near_failure_m: float = .18
+  camera_translation_m: float = .003
+  camera_rotation_deg: float = 1.
+  camera_fovy_delta_deg: float = 1.
+  focal_scale: tuple = (.99,1.01)
+  principal_point_px: float = .2
+  camera_period_steps: tuple = (2,2)
+  camera_latency_steps: tuple = (0,1)
+  frame_drop: float = 0.
+  blur_sigma: tuple = (0.,0.)
+  edge_dropout: float = 0.
+  range_noise_quadratic: float = .00025
+  near_failure_m: float = 0.
 
   def __post_init__(self):
     if not 0 <= self.action_delay_steps[0] <= self.action_delay_steps[1] <= 1:

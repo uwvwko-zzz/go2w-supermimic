@@ -4,14 +4,14 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Go2W · 运行控制</title>
 <style>
-:root{color-scheme:dark;font-family:system-ui,-apple-system,sans-serif;background:#10141b;color:#e4eaf3}*{box-sizing:border-box}body{margin:0;padding:28px}header{display:flex;justify-content:space-between;align-items:center;margin-bottom:24px}h1{font-size:25px;margin:0}header small{color:#93a1b5;font-size:13px}.status{background:#202a36;padding:8px 14px;border-radius:20px;color:#a2b7cb;font-size:13px}main{display:grid;grid-template-columns:minmax(400px,1fr) 350px;gap:22px;max-width:1600px;margin:auto}.card{background:#19212d;border:1px solid #2c3748;border-radius:16px;overflow:hidden}.viewer{background:#080b10;display:flex;align-items:center;justify-content:center;min-height:400px}.viewer img{display:block;width:100%;aspect-ratio:4/3;object-fit:contain}.caption{padding:16px;color:#9cabc0;font-size:13px}.panel{padding:24px}h2{font-size:18px;margin:0 0 8px}.muted{color:#9cabc0;font-size:13px;line-height:1.7}.slider{margin:26px 0}.slider label{display:flex;justify-content:space-between;align-items:center;font-size:14px}output{font:600 21px ui-monospace,monospace;color:#64debf}input[type=range]{width:100%;accent-color:#58cfb1;margin:17px 0 5px;cursor:pointer}.bounds{display:flex;justify-content:space-between;color:#8292a7;font-size:12px}.actions{display:flex;gap:10px;margin:12px 0}button{cursor:pointer;border:1px solid #415067;border-radius:9px;background:#273448;color:#edf3fa;padding:11px 14px;font:inherit;font-size:14px;flex:1}button:hover{filter:brightness(1.2)}button.stop{background:#94404c;border-color:#c05b69;width:100%;font-weight:600}.telemetry{border-top:1px solid #344054;padding-top:20px;margin-top:24px}.metric{display:flex;justify-content:space-between;padding:8px 0;font-size:14px}.metric b{font-family:ui-monospace,monospace}.dot{color:#64debf}.note{margin-top:20px;font-size:12px;color:#8a9ab0;line-height:1.7}@media(max-width:900px){body{padding:16px}main{grid-template-columns:1fr}.viewer{min-height:200px}}
+:root{color-scheme:dark;font-family:system-ui,-apple-system,sans-serif;background:#10141b;color:#e4eaf3}*{box-sizing:border-box}body{margin:0;padding:28px}header{display:flex;justify-content:space-between;align-items:center;margin-bottom:24px}h1{font-size:25px;margin:0}header small{color:#93a1b5;font-size:13px}.status{background:#202a36;padding:8px 14px;border-radius:20px;color:#a2b7cb;font-size:13px}main{display:grid;grid-template-columns:minmax(400px,1fr) 350px;gap:22px;max-width:1600px;margin:auto}.card{background:#19212d;border:1px solid #2c3748;border-radius:16px;overflow:hidden}.viewer{background:#080b10;display:flex;align-items:center;justify-content:center;min-height:400px}.viewer img{display:block;width:100%;height:auto;object-fit:contain}.caption{padding:16px;color:#9cabc0;font-size:13px}.panel{padding:24px}h2{font-size:18px;margin:0 0 8px}.muted{color:#9cabc0;font-size:13px;line-height:1.7}.slider{margin:26px 0}.slider label{display:flex;justify-content:space-between;align-items:center;font-size:14px}output{font:600 21px ui-monospace,monospace;color:#64debf}input[type=range]{width:100%;accent-color:#58cfb1;margin:17px 0 5px;cursor:pointer}.bounds{display:flex;justify-content:space-between;color:#8292a7;font-size:12px}.actions{display:flex;gap:10px;margin:12px 0}button{cursor:pointer;border:1px solid #415067;border-radius:9px;background:#273448;color:#edf3fa;padding:11px 14px;font:inherit;font-size:14px;flex:1}button:hover{filter:brightness(1.2)}button.stop{background:#94404c;border-color:#c05b69;width:100%;font-weight:600}.telemetry{border-top:1px solid #344054;padding-top:20px;margin-top:24px}.metric{display:flex;justify-content:space-between;padding:8px 0;font-size:14px}.metric b{font-family:ui-monospace,monospace}.dot{color:#64debf}.note{margin-top:20px;font-size:12px;color:#8a9ab0;line-height:1.7}@media(max-width:900px){body{padding:16px}main{grid-template-columns:1fr}.viewer{min-height:200px}}
 select{background:#273448;color:#edf3fa;padding:8px;border:1px solid #415067;border-radius:6px;margin:5px}.viewer img{cursor:grab;touch-action:none;user-select:none}.viewer img:active{cursor:grabbing}
 </style>
 </head>
 <body>
 <header><div><h1>Go2W <span style="font-weight:400;color:#9cabc0">/ 运行控制</span></h1><small id="model">正在加载策略…</small></div><div class="status" id="connection">连接中</div></header>
 <main>
-<section class="card"><div class="viewer"><img id="frame" src="/frame.jpg" alt="Go2W 实时仿真画面"></div><div class="caption" id="caption">单环境 · CPU · 实时画面</div></section>
+<section class="card"><div class="viewer"><img id="frame" alt="Go2W 实时仿真画面"></div><div class="caption" id="caption">单环境 · CPU · 实时画面</div></section>
 <section class="card panel">
 <h2>地形与视角</h2>
 <div><select id="terrainKind" aria-label="地形"><option value="flat">平地</option><option value="up">上楼梯</option><option value="down">下楼梯</option><option value="platform">障碍平台</option><option value="slope">斜坡</option><option value="rubble">碎石地</option></select>
@@ -32,7 +32,7 @@ select{background:#273448;color:#edf3fa;padding:8px;border:1px solid #415067;bor
 const sliders=['vx','vy','yaw'].map(id=>document.getElementById(id));
 const connection=document.getElementById('connection');
 let dirty=false,busy=false,actionQueue=[],dragging=false;
-let cameraDelta=[0,0,0],pointer=null,sceneInitialized=false;
+let cameraDelta=[0,0,0],pointer=null,sceneInitialized=false,activeTerrain=null;
 const keys=new Set(),motionKeys=new Set(["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","KeyW","KeyA","KeyS","KeyD","KeyQ","KeyE"]);
 function command(){
  const x=Number(keys.has("ArrowUp")||keys.has("KeyW"))-Number(keys.has("ArrowDown")||keys.has("KeyS"));
@@ -63,6 +63,26 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden)leave()});
 window.addEventListener('pagehide',leave);
 function show(s){
  connection.textContent=s.loading?'正在切换地形…':s.ready?(s.paused?'已暂停':'● 已连接'):'仿真初始化中';
+ if(!sceneInitialized && s.teacher){
+  const kind=document.getElementById('terrainKind');
+  for(const option of [...kind.options])if(!['flat','platform'].includes(option.value))option.remove();
+  kind.querySelector('[value="platform"]').textContent='高台';
+  for(const option of document.getElementById('terrainLevel').options){
+   option.textContent=(Number(option.value)+1)*10+' cm';
+  }
+  sliders[0].value='0.5';
+ }
+ if(s.teacher && activeTerrain!==s.terrain_kind){
+  activeTerrain=s.terrain_kind;
+  const limits=s.command_limits;
+  sliders.forEach((slider,i)=>{
+   slider.max=limits[i];
+   if(slider.disabled && limits[i]>0)slider.value=[0.5,0.2,0.4][i];
+   slider.disabled=limits[i]===0;
+   slider.nextElementSibling.lastElementChild.textContent='+'+limits[i].toFixed(2)+(i===2?' rad/s':' m/s');
+  });
+  labels();
+ }
  if(!sceneInitialized && s.terrain_kind){
   document.getElementById('terrainKind').value=s.terrain_kind;
   document.getElementById('terrainLevel').value=String(s.terrain_level);sceneInitialized=true;
@@ -72,8 +92,12 @@ function show(s){
  document.getElementById('requested').textContent='当前指令：vx '+s.command[0].toFixed(2)+' / vy '+s.command[1].toFixed(2)+' / yaw '+s.command[2].toFixed(2);
  (s.actual||[]).forEach((v,i)=>document.getElementById('actual'+i).textContent=Number(v).toFixed(3)+(i===2?' rad/s':' m/s'));
  if(s.checkpoint)document.getElementById('model').textContent=s.checkpoint+' · 训练步数 '+s.iteration;
- if(s.scene)document.getElementById('caption').textContent=s.scene+' · 单环境 · '+s.device+' · 渲染 '+Number(s.render_fps||0).toFixed(1)+' FPS · 实时倍率 '+Number(s.realtime_factor||0).toFixed(2)+'×';
- if(s.terrain)document.getElementById('note').textContent=s.terrain_revision>=3?'新版训练指令范围：vx ±2 m/s，vy ±1 m/s，yaw ±3 rad/s。实际能力以评估为准。':'当前为前向地形策略。训练范围：vx 0.2–0.45 m/s，vy 0，yaw ±0.05 rad/s；反向和大幅转向尚未验证。切换标签页或断开连接后指令归零。';
+ if(s.scene)document.getElementById('caption').textContent=s.scene+' · 单环境 · '+s.device+(s.render_width?' · '+s.render_width+'×'+s.render_height:'')+' · 渲染 '+Number(s.render_fps||0).toFixed(1)+' FPS · 实时倍率 '+Number(s.realtime_factor||0).toFixed(2)+'×';
+ if(s.teacher){
+  const range=s.teacher_reward_revision>=3?'0.35–2.00':s.teacher_reward_revision===2?'0.35–1.10':'0.40–0.60';
+  document.getElementById('note').textContent='此模型的高台直行训练范围为 '+range+' m/s。GUI 可发送转向、横移和零指令。';
+ }
+ else if(s.terrain)document.getElementById('note').textContent=s.terrain_revision>=3?'新版训练指令范围：vx ±2 m/s，vy ±1 m/s，yaw ±3 rad/s。实际能力以评估为准。':'当前为前向地形策略。训练范围：vx 0.2–0.45 m/s，vy 0，yaw ±0.05 rad/s；反向和大幅转向尚未验证。切换标签页或断开连接后指令归零。';
 }
 async function tick(){
  if(busy||document.hidden)return;busy=true;
@@ -107,7 +131,15 @@ document.getElementById('resetCamera').onclick=resetCamera;
 document.getElementById('changeScene').onclick=()=>{
  zero();actionQueue.push({action:'scene',kind:document.getElementById('terrainKind').value,level:Number(document.getElementById('terrainLevel').value)});
 };
-function nextFrame(){setTimeout(()=>{if(!document.hidden)image.src='/frame.jpg?t='+Date.now();else nextFrame()},16)}
-image.onload=nextFrame;image.onerror=nextFrame;if(image.complete)nextFrame();
+let lastFrameRequest=-Infinity;
+function requestFrame(time){
+ if(time-lastFrameRequest<15){requestAnimationFrame(requestFrame);return}
+ lastFrameRequest=time;
+ image.src='/frame.jpg?t='+Date.now();
+}
+function nextFrame(){requestAnimationFrame(requestFrame)}
+image.onload=nextFrame;
+image.onerror=nextFrame;
+nextFrame();
 </script>
 </body></html>

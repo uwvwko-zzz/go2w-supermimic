@@ -15,10 +15,15 @@ class CourseCfg(SubTerrainCfg):
   kind: str = "rubble"
   bidirectional: bool = False
   stair_tread: float = .45
+  step_heights: tuple[float, ...] = STEP_HEIGHTS
+  max_slope_deg: float = 15.
+  difficulty_steps: int = 5
+  active_levels: int | None = None
 
   def function(self, difficulty, spec, rng):
-    level = min(5, max(0, round(difficulty * 5)))
-    h = STEP_HEIGHTS[level]
+    level = max(0, round(difficulty * self.difficulty_steps))
+    h = self.step_heights[min(level, len(self.step_heights) - 1)]
+    difficulty = min(1., difficulty * self.difficulty_steps / 5)
     sx, sy = self.size
     if self.bidirectional:
       sx = 8.  # Mirror the original course into a 16 m square.
@@ -43,7 +48,10 @@ class CourseCfg(SubTerrainCfg):
                              size=(a/2,b/2,c/2), quat=quat)
         geoms.append(TerrainGeometry(geom=geom, color=(shade,shade,.9*shade,1.)))
     box(sx/2,sy/2,-.1,sx,sy,.2,shade=.6)
-    origin = np.array([1., sy/2, 0.])
+    origin = np.array([8. if self.bidirectional else 1., sy/2, 0.])
+    # Extra rows in the shared vision atlas are reserved for platform courses.
+    if self.active_levels is not None and level >= self.active_levels:
+      return TerrainOutput(origin=origin, geometries=geoms)
     if self.kind in ("up", "down"):
       n, tread = 5, self.stair_tread
       if self.kind == "up":
@@ -62,7 +70,7 @@ class CourseCfg(SubTerrainCfg):
         box(x,sy/2,h/2,.9,sy,h)
     elif self.kind == "slope":
       # A continuous wedge made by a tilted slab with its low edge buried.
-      angle = math.radians(3+12*difficulty)
+      angle = math.radians(3 + (self.max_slope_deg - 3) * difficulty)
       length = 3.
       thickness = .16
       center_z = length/2*math.sin(angle)-thickness/2*math.cos(angle)
@@ -89,8 +97,6 @@ class CourseCfg(SubTerrainCfg):
                 yaw=yaw+.6,pitch=pitch,shade=.55)
     elif self.kind != "flat":
       raise ValueError(self.kind)
-    if self.bidirectional:
-      origin[0] = 8.
     return TerrainOutput(origin=origin, geometries=geoms)
 
 

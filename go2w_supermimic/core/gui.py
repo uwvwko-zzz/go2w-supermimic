@@ -18,6 +18,7 @@ class ControlState:
     self.paused = False
     self.reset_requested = False
     self.camera = [140., -20., 2.5]
+    self.terrain_kinds = ("flat", "up", "down", "platform", "slope", "rubble")
     self.scene_requested = None
     self.loading = False
     self.jpeg = b""
@@ -55,7 +56,7 @@ class ControlState:
     scene = None
     if action == "scene":
       kind, level = request.get("kind"), request.get("level")
-      if kind not in ("flat", "up", "down", "platform", "slope", "rubble") or type(level) is not int or level not in range(6):
+      if kind not in self.terrain_kinds or type(level) is not int or level not in range(6):
         raise ValueError("Invalid terrain selection")
       if not self.status.get("terrain", False):
         raise ValueError("Terrain selection requires a terrain policy")

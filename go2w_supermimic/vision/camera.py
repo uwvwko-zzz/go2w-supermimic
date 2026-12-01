@@ -33,17 +33,18 @@ def installation_rotation(angles):
 def corrupt_depth(image,params,config):
   """Meters BxHxW: edge artifacts, distance noise, blur, near failure, missing pixels."""
   close=image<DR.near_failure_m
-  gradient=(F.max_pool2d(image[:,None],3,1,1)+F.max_pool2d(-image[:,None],3,1,1))[:,0]
-  edge=(gradient.detach()>.08)&(torch.rand_like(image)<DR.edge_dropout)
+  if DR.edge_dropout:
+    gradient=(F.max_pool2d(image[:,None],3,1,1)+F.max_pool2d(-image[:,None],3,1,1))[:,0]
+    edge=(gradient.detach()>.08)&(torch.rand_like(image)<DR.edge_dropout)
   std=config.noise_std+DR.range_noise_quadratic*image.detach().square()
   image=image+torch.randn_like(image)*std
-  image=torch.where(edge,config.far,image)
-  # Per-image 3x3 Gaussian, small enough to avoid convolution weight expansion.
-  # Replicate borders instead of blending invalid padded zero depth.
-  patches=F.unfold(F.pad(image[:,None],(1,1,1,1),mode='replicate'),3).reshape(len(image),9,*image.shape[-2:])
-  grid=torch.tensor([2.,1.,2.,1.,0.,1.,2.,1.,2.],device=image.device)
-  weights=torch.softmax(-grid[None]/(2*params[:,13:14].square().clamp_min(1e-4)),dim=-1)
-  image=(patches*weights[:,:,None,None]).sum(1)
+  if DR.edge_dropout:
+    image=torch.where(edge,config.far,image)
+  if DR.blur_sigma[1]:
+    patches=F.unfold(F.pad(image[:,None],(1,1,1,1),mode='replicate'),3).reshape(len(image),9,*image.shape[-2:])
+    grid=torch.tensor([2.,1.,2.,1.,0.,1.,2.,1.,2.],device=image.device)
+    weights=torch.softmax(-grid[None]/(2*params[:,13:14].square().clamp_min(1e-4)),dim=-1)
+    image=(patches*weights[:,:,None,None]).sum(1)
   missing=close|(torch.rand_like(image)<config.dropout)
   return torch.where(missing,config.far,image).clamp(config.near,config.far)
 
@@ -54,7 +55,9 @@ def transport(renderer,pose,fifo,image,clock,params,noise=True,initial=None):
     fifo=torch.where(initial[:,None,None],pose[:,None].expand_as(fifo),fifo)
   delayed=fifo[torch.arange(len(pose),device=pose.device),params[:,12].long()]
   capture=(clock.long()%params[:,11].long().clamp_min(1))==0
-  deliver=capture & (torch.rand_like(clock)>=DR.frame_drop)
+  deliver=capture
+  if noise and DR.frame_drop:
+    deliver=capture & (torch.rand_like(clock)>=DR.frame_drop)
   if initial is not None: deliver|=initial
   # Render all samples to retain static shapes and gradients; delivered frames are held.
   fresh=renderer.render(delayed[:,:3],delayed[:,3:].reshape(-1,3,3),noise=noise,params=params)

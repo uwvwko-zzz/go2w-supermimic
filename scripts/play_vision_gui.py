@@ -4,8 +4,11 @@ import gc
 from io import BytesIO
 import os
 from pathlib import Path
+import sys
 import threading
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from play_keyboard import keyboard_command_cfg
 from go2w_supermimic.vision.gui import ControlState, make_server
@@ -13,17 +16,20 @@ from go2w_supermimic.vision.gui import ControlState, make_server
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument("--checkpoint", type=Path)
+  parser.add_argument("--checkpoint", "--model", type=Path)
   parser.add_argument("--onnx", type=Path)
   parser.add_argument("--port", type=int, default=8765)
   parser.add_argument("--device", default="cuda:0")
-  parser.add_argument("--terrain-kind", choices=("flat", "up", "down", "platform", "slope", "rubble"), default="rubble")
-  parser.add_argument("--terrain-level", type=int, choices=range(6), default=0)
+  from go2w_supermimic.vision.config import VISION_KINDS, VISION_LEVELS, VISION_LEVEL_COUNTS
+  parser.add_argument("--terrain-kind", choices=VISION_KINDS, default="rubble")
+  parser.add_argument("--terrain-level", type=int, choices=range(VISION_LEVELS), default=0)
   parser.add_argument("--fps", type=int, default=50)
   parser.add_argument("--hide-depth-frustum", action="store_true", help="Hide the cyan depth-camera range outline")
   parser.add_argument("--shadows", action="store_true", help="Enable costly shadows/reflections")
   parser.add_argument("--steps", type=int, default=0, help="Exit after N simulation steps; 0 means until Ctrl+C")
   args = parser.parse_args()
+  if args.terrain_level >= VISION_LEVEL_COUNTS[args.terrain_kind]:
+    parser.error("--terrain-level is out of range for the selected terrain")
   if args.checkpoint and args.onnx:
     parser.error("Choose either --checkpoint or --onnx")
   if args.onnx:

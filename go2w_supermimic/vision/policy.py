@@ -5,7 +5,7 @@ from go2w_supermimic.core.policy import (
   Network, FRAME_DIM, CRITIC_DIM, frame, push_history, critic_input,
 )
 from go2w_supermimic.core.world_model import RunningNorm
-from .config import DepthConfig
+from .config import DepthConfig, VISION_LEVELS, VISION_LEVEL_COUNTS
 
 POLICY_FORMAT = 'go2w-vision-policy-v2'
 
@@ -46,15 +46,17 @@ def load_actor(checkpoint, device='cpu'):
 def evaluation_env_cfg(checkpoint, level=0, kind=None):
   checkpoint_wheel_vel(checkpoint)
   from .env import go2w_vision_env_cfg
-  if level not in range(6):
-    raise ValueError('Terrain level must be 0..5')
+  level_count = VISION_LEVEL_COUNTS[kind] if kind is not None else VISION_LEVELS
+  if level not in range(level_count):
+    raise ValueError(f'Terrain level must be 0..{level_count - 1}')
   cfg=go2w_vision_env_cfg(play=True,history=checkpoint['history'],
       seed=checkpoint['config']['seed'],camera=DepthConfig(**checkpoint['camera']))
   cfg.sim.nconmax=max(cfg.sim.nconmax or 0,512)
   cfg.sim.njmax=max(cfg.sim.njmax or 0,2048)
   gen=cfg.scene.terrain.terrain_generator
   gen.num_rows=1
-  gen.difficulty_range=(level/5,level/5)
+  difficulty = level / (VISION_LEVELS - 1)
+  gen.difficulty_range = (difficulty, difficulty)
   if kind is not None:
     gen.sub_terrains={kind:gen.sub_terrains[kind]}
   return cfg

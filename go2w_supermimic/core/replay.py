@@ -5,6 +5,8 @@ from .world_model import STATE_DIM, ACTION_DIM, CONTEXT_DIM
 
 
 class Replay:
+  priority_course_types = (1,)
+
   def __init__(self, length, num_envs, device, history_dim=0, terrain=False, contacts=False, courses=False, collisions=False):
     if min(length, num_envs) < 1:
       raise ValueError("Replay length and environment count must be positive")
@@ -81,10 +83,12 @@ class Replay:
     valid = candidates['valid'].squeeze(-1).bool().cumprod(1).bool()
     tag = candidates['course']
     moving = (candidates['pose'][:, :, :2].norm(dim=-1) > .001) & valid
-    up = tag[:, :, 0] == 1
-    useful = ((tag[:, :, 2:] > .5).any(-1) & valid & up).any(-1)
+    priority_course = tag[:, :, 0] == self.priority_course_types[0]
+    for course_type in self.priority_course_types[1:]:
+      priority_course = priority_course | (tag[:, :, 0] == course_type)
+    useful = ((tag[:, :, 2:] > .5).any(-1) & valid & priority_course).any(-1)
     # Do not fill the general archive with repeated stationary stair impacts.
-    rare &= (~up.any(-1) | moving.any(-1))
+    rare &= (~priority_course.any(-1) | moving.any(-1))
     if 'collision' in candidates:
       from .collision import collision_events
       rare |= collision_events(candidates)
@@ -96,7 +100,7 @@ class Replay:
     # At least half the batch is always uniform replay, including when sparse.
     parts = [self.sample(batch - n_priority - n_success - n_rare, window, keys)]
     if n_priority:
-      rank = score + 8 * useful.float() + 2 * (moving & up).any(-1).float()
+      rank = score + 8 * useful.float() + 2 * (moving & priority_course).any(-1).float()
       selected = (rank + .001 * torch.rand_like(rank)).topk(n_priority).indices
       parts.append({k:v[selected] for k,v in candidates.items()})
     if n_success: parts.append(self.success_archive.sample(n_success))

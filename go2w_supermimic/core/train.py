@@ -31,7 +31,7 @@ def constants_from_bridge(bridge):
     "rolling_rewards": "unnecessary_wheel_lift" in bridge.env.cfg.rewards,
     "obstacle_progress": "obstacle_progress" in bridge.env.cfg.rewards,
     "wheel_action_scale": bridge.env.cfg.actions["wheel_vel"].scale,
-    "leg_action_scale": torch.tensor(LEG_SCALES if revised else (.25,) * 12, device=dev),
+    "leg_action_scale": torch.tensor(LEG_SCALES if isinstance(bridge.env.cfg.actions["joint_pos"].scale, dict) else (.25,) * 12, device=dev),
     "terrain_rewards": hasattr(bridge, "field"),
     "upright_std": bridge.env.cfg.rewards["upright"].params["std"],
     "default_q": d.default_joint_pos[0, bridge.legs].detach().clone(),
@@ -79,9 +79,12 @@ class Learner:
       from .terrain_world_model import TerrainWorldModel, POLICY_FORMAT as TERRAIN_FORMAT
       from .terrain import SCAN_DIM
       self.model_class, self.format, extra = TerrainWorldModel, TERRAIN_FORMAT, SCAN_DIM
+    teacher = getattr(args, "teacher_task", None)
+    if teacher:
+      self.format = "go2w-supermimic-teacher-v1"
     self.model = self.model_class(tuple(args.wm_hidden), **(
-      {"contacts":args.terrain_revision >= 4, "collisions":args.terrain_revision >= 7} if field is not None else {})).to(args.device)
-    self.actor = Actor(args.history, tuple(args.actor_hidden)).to(args.device)
+      {"contacts":args.terrain_revision >= 4, "collisions":args.terrain_revision >= 7 and not teacher} if field is not None else {})).to(args.device)
+    self.actor = Actor(args.history, tuple(args.actor_hidden), scan_dim=extra if teacher else 0).to(args.device)
     self.critic = Network(CRITIC_DIM + extra, 1, tuple(args.critic_hidden)).to(args.device)
     self.target = copy.deepcopy(self.critic)
     self.optimizers = [torch.optim.Adam(module.parameters(), lr=args.lr)
@@ -172,6 +175,9 @@ class Learner:
       raise ValueError("Checkpoint action order/control timestep differs from this environment")
     if ckpt["history"] != self.args.history:
       raise ValueError("Checkpoint observation history differs")
+    if any(ckpt["config"].get(key) != getattr(self.args, key, None)
+           for key in ("teacher_task", "level", "platform_reward_revision", "gap_reward_revision")):
+      raise ValueError("Resume requires the same Teacher task, obstacle level and reward revision")
     if self.field is not None and ckpt["config"]["seed"] != self.args.seed:
       raise ValueError("Terrain resume requires the same terrain seed")
     if ckpt["config"].get("terrain_revision", 1) != getattr(self.args, "terrain_revision", 1):
@@ -204,7 +210,7 @@ def parser():
   for name, default in (("lr", 2e-4), ("action-noise", 0.15), ("gamma", 0.99), ("lam", 0.95)):
     p.add_argument("--" + name, type=float, default=default)
   p.add_argument("--compile-imagination", action="store_true")
-  p.add_argument("--prioritized-replay", action="store_true")
+  p.add_argument("--prioritized-replay", action=argparse.BooleanOptionalAction, default=False)
   p.add_argument("--actor-lr-scale", type=float, default=.3)
   p.add_argument("--lr-final-frac", type=float, default=.03)
   p.add_argument("--actor-grad-clip-element", type=float, default=.1)
@@ -212,6 +218,8 @@ def parser():
   p.add_argument("--actor-hidden", type=int, nargs="+", default=[256, 128, 64])
   p.add_argument("--critic-hidden", type=int, nargs="+", default=[256, 128, 64])
   p.add_argument("--device", default="cuda:0")
+  p.add_argument("--teacher-task", choices=("platform", "gap"))
+  p.add_argument("--level", type=int, choices=range(6), help="Fixed Teacher obstacle level")
   p.add_argument("--terrain", action="store_true", help="Blind static rough-terrain task")
   p.add_argument("--terrain-revision", type=int, choices=(1, 2, 3, 4, 5, 6, 7), default=1,
                  help="2: larger leg actions; 3: bidirectional commands; 4: rolling rewards and 30cm stairs; 5: performance-gated stair curriculum; 6: wheel-local clearance; 7: v5 plus non-wheel collision termination; new run required")
@@ -223,9 +231,28 @@ def parser():
   return p
 
 
-def main():
+def main(argv=None):
   p = parser()
-  args = p.parse_args()
+  args = p.parse_args(argv)
+  if args.teacher_task:
+    # Shared training settings recorded by go2w_vision_30000. Keep the
+    # requested Teacher concurrency and its separate obstacle curriculum.
+    p.set_defaults(num_envs=8192, iterations=40000, wm_batch=2048, wm_updates=4,
+                   imag_batch=1024, save_interval=500, actor_hold_iterations=20000,
+                   lr_decay_iterations=20000, lr_final_frac=.2, prioritized_replay=True)
+    args = p.parse_args(argv)
+    if args.command_curriculum or args.init_actor:
+      p.error("Teacher uses its own obstacle curriculum and starts from scratch")
+    if args.teacher_task == "platform":
+      args.platform_reward_revision = 5
+    else:
+      args.gap_reward_revision = 3
+    args.terrain = True
+    args.terrain_revision = 7
+  elif args.level is not None:
+    p.error("--level requires --teacher-task")
+  stair_training = args.terrain_revision >= 5 and not args.teacher_task
+  collision_targets = args.terrain_revision >= 7 and not args.teacher_task
   positive = (args.archive_size, args.critic_minibatches, args.lr_decay_iterations, args.num_steps_per_env, args.num_envs, args.iterations, args.buffer_len, args.history, args.wm_window,
               args.wm_batch, args.wm_updates, args.imag_batch, args.horizon, args.critic_epochs,
               args.save_interval, args.log_interval, *args.wm_hidden, *args.actor_hidden,
@@ -238,7 +265,7 @@ def main():
     p.error("Invalid actor learning-rate/gradient protection")
   if args.actor_hold_iterations < 0:
     p.error("actor-hold-iterations must be nonnegative")
-  if args.terrain_revision >= 5 and (not args.command_curriculum or args.archive_size < 2):
+  if stair_training and (not args.command_curriculum or args.archive_size < 2):
     p.error("terrain v5 requires command-curriculum and archive-size >=2")
   if args.prioritized_replay and (not args.terrain or args.terrain_revision < 4):
     p.error("prioritized-replay requires measured contacts from terrain revision >=4")
@@ -250,7 +277,10 @@ def main():
     p.error("Choose resume or init-actor")
   if args.terrain_revision >= 2 and (not args.terrain or args.init_actor):
     p.error("terrain-revision >=2 requires --terrain and cannot initialize a flat actor")
-  if args.terrain:
+  if args.teacher_task:
+    from go2w_supermimic.teacher.env import teacher_env_cfg
+    cfg = teacher_env_cfg(args.teacher_task, args.num_envs, args.seed, args.level, args.history)
+  elif args.terrain:
     from go2w_supermimic.env.terrain import go2w_velocity_terrain_env_cfg
     cfg = go2w_velocity_terrain_env_cfg(history=args.history, seed=args.seed, revision=args.terrain_revision)
   else:
@@ -268,7 +298,11 @@ def main():
     field = None
     if args.terrain:
       from .terrain import TerrainField, TerrainBridge
-      field = TerrainField.from_env(env)
+      if args.teacher_task:
+        from go2w_supermimic.teacher.imagine import TeacherTerrainField
+        field = TeacherTerrainField.for_task(env, args.teacher_task, args.level)
+      else:
+        field = TerrainField.from_env(env)
       bridge = TerrainBridge(env, field)
       env._go2w_posture_bridge = bridge
       print(f"Shared terrain atlas: {field.h.numel()*4/2**20:.1f} MiB", flush=True)
@@ -288,13 +322,13 @@ def main():
     weights = {name: term.weight for name, term in cfg.rewards.items()}
     contact_targets = args.terrain and args.terrain_revision >= 4
     replay = Replay(args.buffer_len, args.num_envs, args.device, FRAME_DIM * args.history,
-                    terrain=args.terrain, contacts=contact_targets, courses=args.terrain_revision >= 5, collisions=args.terrain_revision >= 7)
+                    terrain=args.terrain, contacts=contact_targets, courses=stair_training, collisions=collision_targets)
     start = learner.load(args.resume, bridge.to_env, env.step_dt) if args.resume else 0
     if args.command_curriculum:
       set_command_stage(env.command_manager.get_term("twist").cfg,
                         start - args.command_curriculum_start,
                         stage=(int(learner.curriculum_state['stage']) if learner.curriculum_state else 0)
-                        if args.terrain_revision >= 5 else None)
+                        if stair_training else None)
     if args.terrain and learner.terrain_state is not None:
       terrain = env.scene.terrain
       levels = learner.terrain_state["levels"].to(args.device)
@@ -304,8 +338,10 @@ def main():
       terrain.terrain_levels.copy_(levels)
       terrain.terrain_types.copy_(types)
       terrain.env_origins.copy_(terrain.terrain_origins[levels, types])
+      if args.teacher_task and "failure_streak" in learner.terrain_state:
+        env._teacher_failure_streak = learner.terrain_state["failure_streak"].to(args.device)
       obs, _ = env.reset()
-    if args.terrain_revision >= 5:
+    if stair_training:
       from .stair_curriculum import buffers, next_stage, summary
       stats = buffers(env)
       saved = learner.curriculum_state
@@ -318,7 +354,9 @@ def main():
       raise ValueError("iterations must exceed the resumed checkpoint step")
     if obs["actor"].shape[-1] != FRAME_DIM * args.history:
       raise ValueError("Go2W actor observation dimension mismatch")
-    output = Path(args.output or "logs/go2w/" + datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d_%H-%M-%S"))
+    run_root = Path("logs/teacher") / args.teacher_task if args.teacher_task else Path("logs/go2w")
+    output = Path(args.output) if args.output else run_root / datetime.now(
+      ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d_%H-%M-%S")
     output.mkdir(parents=True, exist_ok=True)
     previous = torch.zeros(args.num_envs, 16, device=args.device)
     ou = torch.zeros_like(previous)
@@ -342,12 +380,14 @@ def main():
             state, pose, context = bridge.state(), bridge.pose(), bridge.context()
             command = env.command_manager.get_command("twist").clone()
             bias = bridge.robot.data.encoder_bias[:, bridge.legs].clone()
-            learner.actor.norm.update(history)
+            scan = field.scan(state, pose) if field is not None else None
+            actor_obs = torch.cat((history, scan), -1) if learner.actor.scan_dim else history
+            learner.actor.norm.update(actor_obs)
             learner.critic.norm.update(learner.critic_input(state, command, context, previous, pose))
             learner.target.norm.load_state_dict(learner.critic.norm.state_dict())
             ou = 0.95 * ou + (1 - 0.95**2)**0.5 * torch.randn_like(ou)
-            action = (learner.actor(history) + args.action_noise * ou).clamp(-1., 1.)
-            if args.terrain_revision >= 5:
+            action = (learner.actor(actor_obs) + args.action_noise * ou).clamp(-1., 1.)
+            if stair_training:
               course_types = env.scene.terrain.terrain_types.clone()
               course_levels = env.scene.terrain.terrain_levels.clone()
               course_origins = env.scene.env_origins.clone()
@@ -366,12 +406,12 @@ def main():
             totals[3:] += (measured[valid] - command[valid]).abs().sum(0)
             interval_steps += 1
             course_data = {}
-            if args.terrain_revision >= 7:
+            if collision_targets:
               label_valid = env._nonwheel_label_valid & ~bad & torch.isfinite(state).all(-1)
               course_data.update(collision=env._nonwheel_hit[:,None].float(),
                                  collision_valid=label_valid[:,None].float())
               nonwheel_terminations += int((env._nonwheel_hit & label_valid).sum())
-            if args.terrain_revision >= 5:
+            if stair_training:
               new_pose = bridge.pose()
               ground_rise = field.sample(new_pose[:,:2]) - field.sample(pose[:,:2])
               forward_motion = (delta[:,:2] * command[:,:2]).sum(-1) > 0
@@ -387,7 +427,7 @@ def main():
                        command=command, bias=bias, **({"world_pose": pose} if args.terrain else {}),
                        **({"next_contacts":bridge.contacts()} if contact_targets else {}), **course_data)
             if valid.any():
-              model_context = context if field is None else torch.cat((context, field.scan(state, pose)), -1)
+              model_context = context if field is None else torch.cat((context, scan), -1)
               learner.model.update_stats(state[valid], action[valid], previous[valid], model_context[valid],
                                           nxt[valid], delta[valid])
             previous = action.clone()
@@ -414,17 +454,27 @@ def main():
                      policy_updates=learner.policy_updates,
                      skipped_updates=learner.skipped_updates, invalid_env_resets=invalid_env_resets,
                      elapsed_s=time.monotonic() - began)
-          if args.terrain_revision >= 7:
+          if collision_targets:
             row['nonwheel_terminations'] = nonwheel_terminations
           if args.terrain:
             row.update({k:v.item() for k,v in learner.model.last_contact_metrics.items()})
-            row["terrain_level_mean"] = env.scene.terrain.terrain_levels.float().mean().item()
-            row["terrain_level_max"] = env.scene.terrain.terrain_levels.max().item()
-          if args.terrain_revision >= 5:
-            velocity_ema = [.9*a + .1*b for a,b in zip(velocity_ema, row['velocity_mae'])]
-            row['terrain_details'] = summary(env)
+            levels = env.scene.terrain.terrain_levels
+            if args.teacher_task:
+              from go2w_supermimic.teacher.env import on_obstacle
+              obstacle = on_obstacle(env)
+              levels = levels[obstacle]
+              if args.level is not None:
+                levels = torch.full_like(levels, args.level)
+              row["obstacle_envs"] = levels.numel()
+              row["flat_envs"] = args.num_envs - levels.numel()
+            row["terrain_level_mean"] = levels.float().mean().item()
+            row["terrain_level_max"] = levels.max().item()
+          if stair_training or args.teacher_task:
             row['weighted_reward_terms'] = dict(zip(env.reward_manager.active_terms,
               (reward_totals / (interval_steps * args.num_envs)).tolist()))
+          if stair_training:
+            velocity_ema = [.9*a + .1*b for a,b in zip(velocity_ema, row['velocity_mae'])]
+            row['terrain_details'] = summary(env)
             row['success_archive_windows'] = 0 if replay.success_archive is None else replay.success_archive.size
             promoted = next_stage(command_stage, step + 1 - args.command_curriculum_start,
                                   env._stair_stats.cpu().numpy(), velocity_ema)
@@ -438,7 +488,7 @@ def main():
           log.write(json.dumps(row) + "\n")
           log.flush()
           print(json.dumps(row), flush=True)
-          if args.terrain_revision >= 5 and promoted != command_stage:
+          if stair_training and promoted != command_stage:
             command_stage = promoted
             env._stair_stats.zero_()  # Fresh performance window for the next stage.
             set_command_stage(env.command_manager.get_term('twist').cfg, 0, stage=command_stage)
@@ -449,7 +499,9 @@ def main():
           if args.terrain:
             learner.terrain_state = {"levels": env.scene.terrain.terrain_levels.cpu().clone(),
                                      "types": env.scene.terrain.terrain_types.cpu().clone()}
-          if args.terrain_revision >= 5:
+            if args.teacher_task and hasattr(env, "_teacher_failure_streak"):
+              learner.terrain_state["failure_streak"] = env._teacher_failure_streak.cpu().clone()
+          if stair_training:
             learner.curriculum_state = dict(stage=command_stage, velocity_ema=velocity_ema,
                                              stats=env._stair_stats.detach().cpu().clone())
           learner.save(output / f"model_{step + 1}.pt", step + 1, bridge.to_env, env.step_dt)

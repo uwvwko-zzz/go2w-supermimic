@@ -2,9 +2,11 @@
 import torch
 from go2w_supermimic.core.replay import Replay as BaseReplay
 from .camera import PARAM_DIM,POSE_HISTORY
-from .config import DepthConfig
+from .config import DepthConfig, VISION_KINDS
 
 class Replay(BaseReplay):
+  priority_course_types = (1, VISION_KINDS.index("platform_down"))
+
   def __init__(self,*args,context_dim=7,**kwargs):
     super().__init__(*args,**kwargs)
     base=self.data['context']; t,n=base.shape[:2]

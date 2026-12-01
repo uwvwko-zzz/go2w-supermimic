@@ -5,17 +5,18 @@ import numpy as np
 from mjlab.terrains.terrain_generator import TerrainOutput, TerrainGeometry
 from go2w_supermimic.env.terrain import CourseCfg
 
-PLATFORM_HEIGHTS = (.10, .20, .30, .40, .50, .60)
-TASK_CONTRACT = 'vision-high-platform-60cm-base-contact-100N-v1'
+from .config import PLATFORM_EDGE, PLATFORM_HEIGHTS
+TASK_CONTRACT = 'vision-platform5cm-stairs25-descent-slope20-v5'
 BASE_CONTACT_THRESHOLD = 100.
 
 
 @dataclass
 class HighPlatformCfg(CourseCfg):
   kind: str = 'platform'
+  platform_heights: tuple[float, ...] = PLATFORM_HEIGHTS
 
   def function(self, difficulty, spec, rng):
-    h = PLATFORM_HEIGHTS[min(5, max(0, round(difficulty * 5)))]
+    h = self.platform_heights[min(len(self.platform_heights) - 1, max(0, round(difficulty * self.difficulty_steps)))]
     sx, sy = self.size
     body = spec.body('terrain')
     geoms = []
@@ -32,3 +33,21 @@ class HighPlatformCfg(CourseCfg):
       end = spawn - 1.5
       box((end/2, sy/2, h/2), (end/2, sy/2, h/2))
     return TerrainOutput(origin=np.array([spawn, sy/2, 0.]), geometries=geoms)
+
+
+@dataclass
+class DownPlatformCfg(HighPlatformCfg):
+  kind: str = 'platform_down'
+
+  def function(self, difficulty, spec, rng):
+    height = self.platform_heights[min(len(self.platform_heights) - 1, max(0, round(difficulty * self.difficulty_steps)))]
+    sx, sy = self.size
+    body = spec.body('terrain')
+    ground = body.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX,
+                           pos=(sx / 2, sy / 2, -.1), size=(sx / 2, sy / 2, .1))
+    platform = body.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX,
+                             pos=(sx / 2, sy / 2, height / 2),
+                             size=(PLATFORM_EDGE, sy / 2, height / 2))
+    return TerrainOutput(origin=np.array([sx / 2, sy / 2, height]),
+                         geometries=[TerrainGeometry(geom=g, color=(.45,.45,.40,1.))
+                                     for g in (ground, platform)])

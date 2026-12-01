@@ -14,8 +14,8 @@ select{background:#273448;color:#edf3fa;padding:8px;border:1px solid #415067;bor
 <section class="card"><div class="viewer"><img id="frame" src="/frame.jpg" alt="Go2W 实时仿真画面"></div><div class="caption" id="caption">单环境 · CPU · 实时画面</div></section>
 <section class="card panel">
 <h2>地形与视角</h2>
-<div><select id="terrainKind" aria-label="地形"><option value="flat">平地</option><option value="up">上楼梯</option><option value="down">下楼梯</option><option value="platform">高台（10–60 cm）</option><option value="slope">斜坡</option><option value="rubble">碎石地</option></select>
-<select id="terrainLevel" aria-label="难度"><option value="0">等级 0 · 台阶 2 cm / 高台 10 cm / 3°</option><option value="1">等级 1 · 台阶 4 cm / 高台 20 cm / 5.4°</option><option value="2">等级 2 · 台阶 8 cm / 高台 30 cm / 7.8°</option><option value="3">等级 3 · 台阶 12 cm / 高台 40 cm / 10.2°</option><option value="4">等级 4 · 台阶 16 cm / 高台 50 cm / 12.6°</option><option value="5">等级 5 · 台阶 20 cm / 高台 60 cm / 15°</option></select></div>
+<div><select id="terrainKind" aria-label="地形"><option value="flat">平地</option><option value="up">上楼梯</option><option value="down">下楼梯</option><option value="platform">上高台（10–60 cm）</option><option value="platform_down">下高台（10–60 cm）</option><option value="slope">斜坡</option><option value="rubble">碎石地</option></select>
+<select id="terrainLevel" aria-label="难度"></select></div>
 <div class="actions"><button id="changeScene">切换地形</button><button id="resetCamera">恢复视角</button></div>
 <div class="muted">在画面上按住左键拖动旋转，滚轮缩放，双击恢复视角。镜头始终跟随机器人。切换地形会重置机器人。</div>
 
@@ -32,6 +32,15 @@ select{background:#273448;color:#edf3fa;padding:8px;border:1px solid #415067;bor
 const sliders=['vx','vy','yaw'].map(id=>document.getElementById(id));
 const connection=document.getElementById('connection');
 let dirty=false,busy=false,actionQueue=[],dragging=false;
+const terrainKind=document.getElementById('terrainKind');
+const terrainLevel=document.getElementById('terrainLevel');
+const terrainLevelLabels=__TERRAIN_LEVEL_LABELS__;
+function updateTerrainLevels(level=0){
+ terrainLevel.replaceChildren(...terrainLevelLabels[terrainKind.value].map((label,i)=>new Option(label,i)));
+ terrainLevel.value=String(level);
+}
+terrainKind.addEventListener('change',()=>updateTerrainLevels());
+updateTerrainLevels();
 let cameraDelta=[0,0,0],pointer=null,sceneInitialized=false;
 const keys=new Set(),motionKeys=new Set(["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","KeyW","KeyA","KeyS","KeyD","KeyQ","KeyE"]);
 function command(){
@@ -65,7 +74,7 @@ function show(s){
  connection.textContent=s.loading?'正在切换地形…':s.ready?(s.paused?'已暂停':'● 已连接'):'仿真初始化中';
  if(!sceneInitialized && s.terrain_kind){
   document.getElementById('terrainKind').value=s.terrain_kind;
-  document.getElementById('terrainLevel').value=String(s.terrain_level);sceneInitialized=true;
+  updateTerrainLevels(s.terrain_level);sceneInitialized=true;
  }
  document.getElementById('changeScene').disabled=!!s.loading||!s.terrain;
  document.getElementById('pause').textContent=s.paused?'继续仿真':'暂停仿真';

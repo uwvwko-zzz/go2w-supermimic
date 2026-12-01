@@ -16,6 +16,9 @@ import numpy as np
 import onnxruntime as ort
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from go2w_supermimic.vision.config import (PLATFORM_EDGE, VISION_PLATFORM_HEIGHTS, VISION_KINDS, VISION_LEVELS,
+                                             VISION_LEVEL_COUNTS, VISION_MAX_SLOPE_DEG, VISION_STEP_HEIGHTS)
 LEGS = ('FL', 'FR', 'RL', 'RR')
 LEG_NAMES = [f'{leg}_{joint}_joint' for leg in LEGS for joint in ('hip', 'thigh', 'calf')]
 WHEEL_NAMES = [f'{leg}_wheel_joint' for leg in LEGS]
@@ -28,12 +31,16 @@ def main(vision):
   parser.add_argument('--vy', type=float, default=0.)
   parser.add_argument('--yaw', type=float, default=0.)
   parser.add_argument('--port', type=int, default=8765)
+  parser.add_argument('--terrain-kind', choices=VISION_KINDS if vision else VISION_KINDS[:-1], default='flat')
+  parser.add_argument('--terrain-level', type=int, choices=range(VISION_LEVELS if vision else 6), default=0)
   parser.add_argument('--fps', type=int, default=30)
   parser.add_argument('--steps', type=int, default=0, help='Control steps; 0 runs until viewer closes')
   display = parser.add_mutually_exclusive_group()
   display.add_argument('--gui', action='store_true', help='Open the native MuJoCo viewer (default)')
   display.add_argument('--headless', action='store_true', help='Run without a viewer')
   args = parser.parse_args()
+  if vision and args.terrain_level >= VISION_LEVEL_COUNTS[args.terrain_kind]:
+    parser.error("--terrain-level is out of range for the selected terrain")
   meta = json.loads(args.onnx.with_suffix('.json').read_text())
   if (meta['format'] == 'go2w-vision-policy-v2') != vision:
     parser.error('Model type does not match this script')
@@ -43,6 +50,9 @@ def main(vision):
     parser.error('--headless requires --steps')
   session = ort.InferenceSession(str(args.onnx), providers=['CPUExecutionProvider'])
   xml_path = ROOT/'go2w_supermimic/robot/model/go2w.xml'
+  base_heights = (.02, .04, .08, .12, .16, .20)
+  stair_heights = VISION_STEP_HEIGHTS if vision else base_heights
+
   def build_model(kind='flat', level=0):
     tree = ET.parse(xml_path)
     tree.find('compiler').set('meshdir', str(xml_path.parent/'assets'))
@@ -62,7 +72,7 @@ def main(vision):
                     kp='40' if calf else '20',kv='2' if calf else '1',
                     ctrllimited='false',forcelimited='true',forcerange='-45 45' if calf else '-23.5 23.5')
     ET.SubElement(world, 'geom', name='ground', type='box', pos='0 0 -.1', size='50 50 .1', group='0', friction='1 .005 .0001', rgba='.42 .46 .42 1')
-    h=(.02,.04,.08,.12,.16,.20)[level]
+    h=stair_heights[level] if kind in ('up', 'down') else base_heights[min(level, 5)]
     def box(x,y,z,sx,sy,sz,angle=0.):
       ET.SubElement(world,'geom',type='box',pos=f'{x} {y} {z}',size=f'{sx/2} {sy/2} {sz/2}',
                     quat=f'{math.cos(angle/2)} 0 {math.sin(angle/2)} 0',group='0',friction='0.8 0.02 0.001',rgba='.48 .48 .42 1')
@@ -77,14 +87,18 @@ def main(vision):
           else: length=tread
           box(x,0,height/2,length,8,height)
       if kind=='down': box(0,0,2.5*h,2,8,5*h)
+    elif kind=='platform_down':
+      height = VISION_PLATFORM_HEIGHTS[level]
+      box(0, 0, height / 2, 2 * PLATFORM_EDGE, 16., height)
     elif kind=='platform':
-      height=(.1,.2,.3,.4,.5,.6)[level] if vision else h
+      height=VISION_PLATFORM_HEIGHTS[level] if vision else h
       for direction in (-1,1):
         if vision: box(direction*4.75,0,height/2,6.5,8,height)
         else:
           for x in (1.6,3.6): box(direction*x,0,height/2,.9,8,height)
     elif kind=='slope':
-      a=math.radians(3+12*level/5)
+      max_slope = VISION_MAX_SLOPE_DEG if vision else 15.
+      a=math.radians(3 + (max_slope - 3) * level / 5)
       for direction in (-1,1):
         box(direction*2.5,0,1.5*math.sin(a)-.08*math.cos(a),3,8,.16,-direction*a)
         height=3*math.sin(a); box(direction*5.3,0,height/2,2.6,8,height)
@@ -96,7 +110,15 @@ def main(vision):
             height=h*rng.uniform(.35,.7); sx,sy=rng.uniform(.35,.65,2)
             box(direction*(x+rng.uniform(-.12,.12)),y,height/2,sx,sy,height)
     return mujoco.MjModel.from_xml_string(ET.tostring(tree.getroot(), encoding='unicode'))
-  model = build_model()
+  def spawn_height(kind, level):
+    if kind == 'down':
+      return .44 + 5 * stair_heights[level]
+    if kind == 'platform_down':
+      return .44 + VISION_PLATFORM_HEIGHTS[level]
+    return .44
+
+  kind, level = args.terrain_kind, args.terrain_level
+  model = build_model(kind, level)
   model.opt.timestep = .005
   model.opt.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
   model.opt.iterations = 10; model.opt.ls_iterations = 20
@@ -114,7 +136,7 @@ def main(vision):
   kp = np.array([v for _ in LEGS for v in (20., 20., 40.)])
   kd = np.array([v for _ in LEGS for v in (1., 1., 2.)])
   limits = np.array([v for _ in LEGS for v in (23.5, 23.5, 45.)])
-  data.qpos[2] = .44; data.qpos[qidx] = nominal
+  data.qpos[2] = spawn_height(kind, level); data.qpos[qidx] = nominal
   mujoco.mj_forward(model, data)
   history_len = meta['history']; widths = (3, 3, 12, 12, 16, 3)
   histories = [np.zeros((history_len, n), np.float32) for n in widths]
@@ -161,13 +183,13 @@ def main(vision):
       from go2w_supermimic.vision.gui import ControlState, make_server
     else:
       from go2w_supermimic.core.gui import ControlState, make_server
-    state=ControlState(); server=make_server(state,args.port)
+    state = ControlState()
+    server = make_server(state, args.port, default_forward_speed=0.5) if vision else make_server(state, args.port)
     worker=threading.Thread(target=server.serve_forever,daemon=True); worker.start()
     renderer=mujoco.Renderer(model, height=480, width=640)
     cam=mujoco.MjvCamera(); mujoco.mjv_defaultFreeCamera(model,cam)
     print(f'Native MuJoCo GUI ready: http://127.0.0.1:{server.server_port}/',flush=True)
     try:
-      kind,level='flat',0
       count=0; next_render=0.; last_image=None
       while not args.steps or count<args.steps:
         start=time.monotonic()
@@ -179,14 +201,14 @@ def main(vision):
           model.opt.timestep=.005; model.opt.integrator=mujoco.mjtIntegrator.mjINT_IMPLICITFAST; model.opt.iterations=10; model.opt.ls_iterations=20; model.opt.impratio=10; model.opt.cone=mujoco.mjtCone.mjCONE_ELLIPTIC
           data=mujoco.MjData(model)
           for idx,name in enumerate(LEG_NAMES): model.dof_armature[vidx[idx]]=.02 if '_calf_' in name else .01
-          data.qpos[2]=.44+(5*(.02,.04,.08,.12,.16,.20)[level] if kind=='down' else 0)
+          data.qpos[2]=spawn_height(kind, level)
           data.qpos[qidx]=nominal; mujoco.mj_forward(model,data)
           last.fill(0); first_frame=True
           for hist in histories: hist.fill(0)
           renderer=mujoco.Renderer(model,height=480,width=640)
           state.finish_scene()
         if state.take_reset():
-          mujoco.mj_resetData(model,data); data.qpos[2]=.44+(5*(.02,.04,.08,.12,.16,.20)[level] if kind=='down' else 0); data.qpos[qidx]=nominal
+          mujoco.mj_resetData(model,data); data.qpos[2]=spawn_height(kind, level); data.qpos[qidx]=nominal
           mujoco.mj_forward(model,data); last.fill(0); first_frame=True
           for hist in histories: hist.fill(0)
         with state.lock:
@@ -219,7 +241,7 @@ def main(vision):
       step()
       if os.environ.get('GO2W_TRACE') and i % 50 == 0:
         print('TRACE', i, float(data.qpos[2]), float(data.qvel[5]), flush=True)
-    print(f'Completed {args.steps} native MuJoCo steps; base height={data.qpos[2]:.3f} m')
+    print(f'Completed {args.steps} native MuJoCo steps; base x={data.qpos[0]:.3f} m; height={data.qpos[2]:.3f} m')
   else:
     from mujoco import viewer as mjviewer
     with mjviewer.launch_passive(model,data) as viewer:

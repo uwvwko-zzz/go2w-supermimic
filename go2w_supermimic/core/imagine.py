@@ -26,7 +26,7 @@ def survival(state):
   return torch.sigmoid((-gravity[:, 2] - math.cos(math.radians(70))) / 0.08)
 
 
-def reward_terms(state, action, previous, command, constants, survival_prob, scan=None):
+def reward_terms(state, action, previous, command, constants, survival_prob, scan=None, rolling_input=None):
   v, w = state[:, LIN_VEL], state[:, ANG_VEL]
   q, qd, wd = state[:, LEG_POS], state[:, LEG_VEL], state[:, WHEEL_VEL]
   standing = (command.square().sum(-1) < 1e-6).float()
@@ -64,7 +64,8 @@ def reward_terms(state, action, previous, command, constants, survival_prob, sca
     if scan is None:
       raise ValueError("Rolling rewards require a terrain scan")
     from .rolling_rewards import rolling_costs
-    terms.update(rolling_costs(state, command, scan, constants["default_q"]))
+    terms.update(rolling_costs(state if rolling_input is None else rolling_input,
+                               command, scan, constants["default_q"]))
   if constants.get("obstacle_progress", False):
     from .obstacle_rewards import obstacle_progress
     terms["obstacle_progress"] = obstacle_progress(state, command, scan)
@@ -97,13 +98,17 @@ def discounted_objective(rewards, continuation, terminal_value, gamma=.99):
 def make_imagined_step(model, actor, constants, weights, env_action_order,
                        dt=.02, noise=True, field=None):
   """Pure single-step graph, shared by eager and compiled execution."""
-  def step(state, previous, history, pose, scan, command, context, bias):
-    action = actor(history)
+  teacher = bool(getattr(actor, "scan_dim", 0))
+  def step(state, previous, history, pose, scan, command, context, bias, course=None):
+    action = actor(torch.cat((history, scan), -1) if teacher else history)
+    contacts = None
     model_context = context if field is None else torch.cat((context, scan), -1)
     collision_prob = None
     if constants.get('nonwheel_collision', False):
       nxt, delta, _, collision_logit = model.forward_all(state, action, previous, model_context)
       collision_prob = collision_logit.squeeze(-1).sigmoid()
+    elif teacher:
+      nxt, delta, contacts = model.forward_with_contacts(state, action, previous, model_context)
     else:
       nxt, delta = model(state, action, previous, model_context)
     if field is not None:
@@ -113,8 +118,14 @@ def make_imagined_step(model, actor, constants, weights, env_action_order,
     cont = survival(nxt)
     if collision_prob is not None:
       cont = cont * (1. - collision_prob)
+    rolling_input = None
+    if teacher and constants.get("rolling_rewards", False):
+      from .rolling_rewards import rolling_state
+      rolling_input = rolling_state(nxt, field, pose)
     terms = reward_terms(nxt, action, previous, command, constants, cont,
-                         scan=next_scan)
+                         scan=next_scan, rolling_input=rolling_input)
+    if teacher:
+      cont = field.reward_terms(terms, course, nxt, pose, contacts, cont, command)
     reward = dt * sum(weights[name] * value for name, value in terms.items())
     latest = frame(nxt, action[:, env_action_order], command, bias, noise=noise)
     history = push_history(history, latest, actor.history)
@@ -141,10 +152,11 @@ def rollout(model, actor, target_critic, seed, constants, weights, env_action_or
                                  dt, noise, field)
   rewards, continuations, inputs, next_inputs = [], [], [], []
   scan = None if field is None else field.scan(state, pose)
+  course_args = (field.course(pose),) if getattr(actor, "scan_dim", 0) else ()
   for _ in range(horizon):
     inputs.append(value_input(state, previous, scan).detach())
     state, previous, history, pose, scan, reward, cont = step_fn(
-      state, previous, history, pose, scan, command, context, bias)
+      state, previous, history, pose, scan, command, context, bias, *course_args)
     rewards.append(reward)
     continuations.append(cont)
     next_inputs.append(value_input(state, previous, scan).detach())

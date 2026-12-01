@@ -7,6 +7,9 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from .config import (VISION_KINDS, VISION_LEVEL_COUNTS, VISION_MAX_SLOPE_DEG,
+                     VISION_PLATFORM_HEIGHTS, VISION_STEP_HEIGHTS)
+
 
 class ControlState:
   def __init__(self, timeout=2.):
@@ -55,7 +58,7 @@ class ControlState:
     scene = None
     if action == "scene":
       kind, level = request.get("kind"), request.get("level")
-      if kind not in ("flat", "up", "down", "platform", "slope", "rubble") or type(level) is not int or level not in range(6):
+      if kind not in VISION_KINDS or type(level) is not int or level not in range(VISION_LEVEL_COUNTS[kind]):
         raise ValueError("Invalid terrain selection")
       if not self.status.get("terrain", False):
         raise ValueError("Terrain selection requires a terrain policy")
@@ -107,8 +110,16 @@ class ControlState:
       self.status.update(ready=True, actual=actual, step=step, **metadata)
 
 
-def make_server(state, port=8765):
+def make_server(state, port=8765, *, default_forward_speed=0.3):
   html = Path(__file__).with_name("gui.html").read_bytes()
+  labels = {kind: [f"等级 {i}" for i in range(count)] for kind, count in VISION_LEVEL_COUNTS.items()}
+  for kind in ("up", "down"):
+    labels[kind] = [f"{h * 100:.0f} cm" for h in VISION_STEP_HEIGHTS]
+  for kind in ("platform", "platform_down"):
+    labels[kind] = [f"{h * 100:.0f} cm" for h in VISION_PLATFORM_HEIGHTS]
+  labels["slope"] = [f"{3 + i * (VISION_MAX_SLOPE_DEG - 3) / 5:g}°" for i in range(6)]
+  html = html.replace(b"__TERRAIN_LEVEL_LABELS__", json.dumps(labels).encode())
+  html = html.replace(b'step="0.01" value="0.3"', f'step="0.01" value="{default_forward_speed:g}"'.encode(), 1)
 
   class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):

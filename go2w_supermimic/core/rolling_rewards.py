@@ -47,13 +47,21 @@ def rolling_costs(state, command, scan, default_q):
   return {'unnecessary_wheel_lift':gate*lift, 'rolling_leg_motion':gate*motion}
 
 
+def rolling_state(state, field, pose):
+  """Wheel clearance expects base height measured from the local ground."""
+  if field.relative_state_height:
+    return state
+  height = state[:, :1] - field.sample(pose[:, :2])[:, None]
+  return torch.cat((height, state[:, 1:]), dim=1)
+
+
 def env_rolling_cost(env, term):
   from .terrain import TerrainField, TerrainBridge
   bridge = getattr(env,'_go2w_posture_bridge',None)
   if bridge is None:
     bridge = TerrainBridge(env,TerrainField.from_env(env))
     env._go2w_posture_bridge = bridge
-  state = bridge.state()
-  return rolling_costs(state, env.command_manager.get_command('twist'),
-                       bridge.field.scan(state,bridge.pose()),
+  state, pose = bridge.state(), bridge.pose()
+  return rolling_costs(rolling_state(state, bridge.field, pose), env.command_manager.get_command('twist'),
+                       bridge.field.scan(state, pose),
                        bridge.robot.data.default_joint_pos[0,bridge.legs])[term]

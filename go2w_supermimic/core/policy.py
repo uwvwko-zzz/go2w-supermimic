@@ -53,8 +53,9 @@ class Network(nn.Module):
 
 
 class Actor(Network):
-  def __init__(self, history=5, hidden=(256, 128, 64), actor_wheel_vel=False):
-    super().__init__((LEGACY_FRAME_DIM if actor_wheel_vel else FRAME_DIM) * history, 16, hidden)
+  def __init__(self, history=5, hidden=(256, 128, 64), actor_wheel_vel=False, *, scan_dim=0):
+    super().__init__((LEGACY_FRAME_DIM if actor_wheel_vel else FRAME_DIM) * history + scan_dim, 16, hidden)
+    self.scan_dim = scan_dim
     self.actor_wheel_vel = actor_wheel_vel
     self.history, self.hidden = history, tuple(hidden)
     nn.init.uniform_(self.net[-1].weight, -0.01, 0.01)

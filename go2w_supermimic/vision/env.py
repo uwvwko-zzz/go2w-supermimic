@@ -1,7 +1,7 @@
 """Fresh task configs built on v7; never modifies an existing blind config or model asset."""
 from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
 from go2w_supermimic.env.terrain import go2w_velocity_terrain_env_cfg
-from .config import DepthConfig
+from .config import DepthConfig, VISION_LEVELS, VISION_LEVEL_COUNTS, VISION_MAX_SLOPE_DEG, VISION_PLATFORM_HEIGHTS, VISION_STEP_HEIGHTS
 
 
 def depth_observation(env, camera, noise=True,randomize=True):
@@ -23,14 +23,31 @@ def go2w_vision_env_cfg(play=False,history=5,seed=0,revision=7,camera=None,rando
   if revision != 7:
     raise ValueError('Vision v1 uses the v7 task contract')
   cfg=go2w_velocity_terrain_env_cfg(play=play,history=history,seed=seed,revision=7)
-  from .terrain import HighPlatformCfg, BASE_CONTACT_THRESHOLD
+  from .terrain import HighPlatformCfg, DownPlatformCfg, BASE_CONTACT_THRESHOLD
   from .curriculum import curriculum
-  from mjlab.managers import CurriculumTermCfg
+  from mjlab.managers import CurriculumTermCfg, RewardTermCfg
   from mjlab.sensor import ContactMatch
   gen = cfg.scene.terrain.terrain_generator
-  gen.sub_terrains['platform'] = HighPlatformCfg(proportion=.1, bidirectional=True)
+  gen.sub_terrains['platform'] = HighPlatformCfg(proportion=.15, bidirectional=True)
+  gen.sub_terrains['platform_down'] = DownPlatformCfg(proportion=.10, bidirectional=True)
+  gen.num_rows = VISION_LEVELS
+  for kind, course in gen.sub_terrains.items():
+    course.active_levels = VISION_LEVEL_COUNTS[kind]
+    course.difficulty_steps = VISION_LEVELS - 1
+  for kind in ('platform', 'platform_down'):
+    gen.sub_terrains[kind].platform_heights = VISION_PLATFORM_HEIGHTS
+  gen.sub_terrains['up'].proportion = .25
+  gen.sub_terrains['down'].proportion = .10
+  gen.sub_terrains['slope'].proportion = .15
+  gen.sub_terrains['slope'].max_slope_deg = VISION_MAX_SLOPE_DEG
+  gen.sub_terrains['rubble'].proportion = .15
+  for kind in ('up', 'down'):
+    gen.sub_terrains[kind].step_heights = VISION_STEP_HEIGHTS
   if not play:
+    from .rewards import env_platform_retreat_cost
+    cfg.commands["twist"].traversal_kinds += ("platform_down",)
     cfg.curriculum['course'] = CurriculumTermCfg(func=curriculum)
+    cfg.rewards['platform_retreat'] = RewardTermCfg(func=env_platform_retreat_cost, weight=-1.5)
   # Preserve the replay label key, but redefine it consistently as BASE contact.
   # Legs may support a climb; touching a riser must not immediately end it.
   for sensor in cfg.scene.sensors:
@@ -49,6 +66,6 @@ def go2w_vision_env_cfg(play=False,history=5,seed=0,revision=7,camera=None,rando
   cfg.events['vision_camera_reset']=EventTermCfg(func=reset_camera,mode='reset')
   cfg.observations['depth']=ObservationGroupCfg(
       terms={'image':ObservationTermCfg(func=depth_observation,
-          params={'camera':camera or DepthConfig(),'noise':True,'randomize':randomize and not play})},
+          params={'camera':camera or DepthConfig(),'noise':randomize and not play,'randomize':randomize and not play})},
       concatenate_terms=True,flatten_history_dim=False,enable_corruption=False)
   return cfg

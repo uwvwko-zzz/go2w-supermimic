@@ -132,6 +132,11 @@ def make_imagined_step(model, actor, constants, weights, env_action_order,
       reward_constants=dict(constants,actual_torques=(leg,wheel))
     terms = reward_terms(nxt, action, previous, command, reward_constants, cont,
                          scan=next_scan)
+    if "platform_retreat" in weights:
+      from .rewards import platform_retreat_cost
+      terms["platform_retreat"] = platform_retreat_cost(
+        pose, nxt[:, LIN_VEL], command, field.platform_origins
+      )
     reward = dt * sum(weights[name] * value for name, value in terms.items())
     latest = frame(nxt, action[:, env_action_order], command, bias, noise=noise)
     history = push_history(history, latest, actor.history)

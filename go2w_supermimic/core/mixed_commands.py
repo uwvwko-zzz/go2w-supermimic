@@ -25,7 +25,7 @@ class MixedVelocityCommand(UniformVelocityCommand):
   def _resample_command(self, env_ids):
     super()._resample_command(env_ids)
     gen = self._env.cfg.scene.terrain.terrain_generator
-    stair_columns = torch.tensor([c.kind in ('up','down') for c in gen.sub_terrains.values()],device=self.device)
+    stair_columns = torch.tensor([c.kind in self.cfg.traversal_kinds for c in gen.sub_terrains.values()],device=self.device)
     stairs = stair_columns[self._env.scene.terrain.terrain_types[env_ids]]
     mixed = mix_commands(self.vel_command_b[env_ids],stairs)
     # Stair magnitudes must obey the current curriculum bounds, including reverse.
@@ -40,5 +40,6 @@ class MixedVelocityCommand(UniformVelocityCommand):
 @dataclass(kw_only=True)
 class MixedVelocityCommandCfg(UniformVelocityCommandCfg):
   hold_stair_command: bool = False
+  traversal_kinds: tuple[str, ...] = ("up", "down")
   def build(self, env):
     return MixedVelocityCommand(self,env)

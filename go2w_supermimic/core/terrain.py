@@ -6,6 +6,8 @@ from .bridge import Go2WBridge
 SCAN_DIM = 21 * 13
 
 class TerrainField:
+  relative_state_height = True
+
   def __init__(self, heights, origin, resolution=.04):
     self.h, self.origin, self.res = heights, origin, resolution
     x,y = torch.meshgrid(torch.linspace(-1,1,21,device=heights.device),
@@ -31,10 +33,13 @@ class TerrainField:
     c,s = pose[:,2:3].cos(),pose[:,2:3].sin()
     dx,dy = self.offsets[:,0],self.offsets[:,1]
     xy = pose[:,None,:2]+torch.stack((c*dx-s*dy,s*dx+c*dy),-1)
-    return (state[:,:1]+self.sample(pose[:,:2])[:,None]-self.sample(xy)).clamp(-1.5,1.5)
+    z = state[:, :1]
+    if self.relative_state_height:
+      z = z + self.sample(pose[:, :2])[:, None]
+    return (z - self.sample(xy)).clamp(-1.5, 1.5)
 
   @classmethod
-  def from_env(cls, env, resolution=.04):
+  def from_env(cls, env, resolution=.04, *, preserve_negative=False):
     """Rasterize exact oriented boxes in small bounding rectangles, no per-pixel rays.
 
     Shared CPU build is ~6 MB at 4 cm for a 48 x 48 m atlas. No robot geometry.
@@ -57,7 +62,8 @@ class TerrainField:
     lo=np.min([b[3][:2] for b in boxes],axis=0)-resolution
     hi=np.max([b[4][:2] for b in boxes],axis=0)+resolution
     shape=np.ceil((hi-lo)/resolution).astype(int)+1
-    heights=np.zeros((shape[1],shape[0]),dtype=np.float32)
+    background = -np.inf if preserve_negative else 0.
+    heights=np.full((shape[1],shape[0]),background,dtype=np.float32)
     for center,rot,size,low,high in boxes:
       start=np.maximum(0,np.floor((low[:2]-lo)/resolution).astype(int))
       end=np.minimum(shape,np.ceil((high[:2]-lo)/resolution).astype(int)+1)
@@ -74,9 +80,10 @@ class TerrainField:
         else:
           z1=(-size[k]-base)/slope; z2=(size[k]-base)/slope
           lower=np.maximum(lower,np.minimum(z1,z2)); upper=np.minimum(upper,np.maximum(z1,z2))
-      surface=np.where(valid & (lower<=upper),upper,0)
+      surface=np.where(valid & (lower<=upper),upper,background)
       patch=heights[start[1]:end[1],start[0]:end[0]]
       np.maximum(patch,surface,out=patch)
+    heights[~np.isfinite(heights)] = 0.
     return cls(torch.as_tensor(heights,device=env.device),tuple(lo),resolution)
 
 
@@ -91,5 +98,6 @@ class TerrainBridge(Go2WBridge):
 
   def state(self):
     state=super().state()
-    state[:,0]-=self.field.sample(self.robot.data.root_link_pos_w[:,:2])
+    if self.field.relative_state_height:
+      state[:,0]-=self.field.sample(self.robot.data.root_link_pos_w[:,:2])
     return state
