@@ -76,7 +76,7 @@ class Replay:
     if self.success_archive is None:
       self.archive = WindowArchive(max(1, capacity // 2))
       self.success_archive = WindowArchive(max(1, capacity - capacity // 2))
-    keys = tuple(k for k in self.data if k not in ('history', 'command', 'bias'))
+    keys = tuple(k for k in self.data if k not in ('history', 'command', 'bias', 'climb_best', 'climb_approach'))
     n_priority = batch // 4
     candidates = self.sample(max(1, n_priority * 4), window, keys)
     score, rare = event_scores(candidates)

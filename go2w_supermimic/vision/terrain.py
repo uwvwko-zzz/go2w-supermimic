@@ -6,7 +6,7 @@ from mjlab.terrains.terrain_generator import TerrainOutput, TerrainGeometry
 from go2w_supermimic.env.terrain import CourseCfg
 
 from .config import PLATFORM_EDGE, PLATFORM_HEIGHTS
-TASK_CONTRACT = 'vision-platform5cm-stairs25-descent-slope20-v5'
+TASK_CONTRACT = 'vision-platform5cm-stairs25-supported-ascent-v9'
 BASE_CONTACT_THRESHOLD = 100.
 
 

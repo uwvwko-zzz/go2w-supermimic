@@ -13,10 +13,11 @@ import torch
 
 from go2w_supermimic.core.bridge import Go2WBridge, pose_delta
 from go2w_supermimic.core.world_model import Go2WWorldModel
-from .policy import Actor, Network, FRAME_DIM, CRITIC_DIM, POLICY_FORMAT, critic_input, checkpoint_wheel_vel
+from .policy import Actor, Network, FRAME_DIM, CRITIC_DIM, POLICY_FORMAT, critic_input, checkpoint_wheel_vel, load_actor
 from .replay import Replay
 from .randomization import DR
 from .terrain import TASK_CONTRACT
+from .config import VISION_KINDS
 from .imagine import frozen, rollout, make_imagined_step
 from go2w_supermimic.core.recovery import recover_invalid_envs
 
@@ -84,6 +85,9 @@ class Learner:
     self.model = self.model_class(tuple(args.wm_hidden), **(
       {"contacts":args.terrain_revision >= 4, "collisions":args.terrain_revision >= 7,"context_dim":args.context_dim} if field is not None else {})).to(args.device)
     self.actor = Actor(args.history, tuple(args.actor_hidden)).to(args.device)
+    if hasattr(field, "climb_course"):
+      from .climb import CLIMB_PROGRESS_DIM
+      extra += CLIMB_PROGRESS_DIM
     self.critic = Network(CRITIC_DIM + extra + args.context_dim - 7, 1, tuple(args.critic_hidden)).to(args.device)
     self.target = copy.deepcopy(self.critic)
     self.optimizers = [torch.optim.Adam(module.parameters(), lr=args.lr)
@@ -94,10 +98,14 @@ class Learner:
     self.terrain_state = None
     self.env_steps = 0
     self.imagined_step = None
+    self.retention_actor = None
+    self.retention_metrics = {}
 
-  def critic_input(self, state, command, context, previous, pose):
+  def critic_input(self, state, command, context, previous, pose, climb_best=None):
     x = critic_input(state, command, context, previous)
-    return x if self.field is None else torch.cat((x, self.field.scan(state, pose)), -1)
+    if self.field is not None:
+      x = torch.cat((x, self.field.scan(state, pose)), -1)
+    return x if climb_best is None else torch.cat((x, climb_best), -1)
 
   def fit(self, b):
     if self.field is not None:
@@ -113,18 +121,32 @@ class Learner:
       return None
     return loss.item()
 
-  def improve(self, seed, constants, weights, env_order, dt):
+  def improve(self, seed, constants, weights, env_order, dt, train_actor=True):
     args = self.args
     if args.compile_imagination and self.imagined_step is None:
       step = make_imagined_step(self.model,self.actor,constants,weights,env_order,
                                 dt=dt,field=self.field)
       self.imagined_step = torch.compile(step, dynamic=False, fullgraph=False)
-    with frozen(self.model, self.target):
+    with frozen(self.model, self.target), torch.set_grad_enabled(train_actor):
       actor_loss, inputs, targets = rollout(
         self.model, self.actor, self.target, seed, constants, weights, env_order,
         horizon=args.horizon, dt=dt, gamma=args.gamma, lam=args.lam, field=self.field,
         step_fn=self.imagined_step)
-      if not update(self.optimizers[1], actor_loss, self.actor.parameters(), args.actor_grad_clip_element):
+      if train_actor and self.retention_actor is not None:
+        # Anchor actual replay observations of the other courses. Platform
+        # ascent still gets its Actor gradient solely from imagination.
+        eligible = (seed["course"][:, 0] != VISION_KINDS.index("platform")) & seed["valid"][:, 0].bool()
+        history = seed["history"][eligible]
+        if len(history):
+          camera = self.field.camera.config
+          depth = seed["camera_image"][eligible].float().reshape(-1, 1, camera.height, camera.width) / 255.
+          with torch.no_grad():
+            target = self.retention_actor(history, depth)
+          retention_loss = torch.nn.functional.mse_loss(self.actor(history, depth), target)
+          actor_loss = actor_loss + args.retention_weight * retention_loss
+          self.retention_metrics = {"retention_action_mse": retention_loss.detach().item(),
+                                    "retention_seeds": len(history)}
+      if train_actor and not update(self.optimizers[1], actor_loss, self.actor.parameters(), args.actor_grad_clip_element):
         self.skipped_updates += 1
         return None, None
     x, y = inputs.flatten(0, 1), targets.flatten()
@@ -143,8 +165,8 @@ class Learner:
         target.lerp_(source, 0.02)
       # Running normalization is a coordinate system, not an EMA weight.
       self.target.norm.load_state_dict(self.critic.norm.state_dict())
-    self.policy_updates += 1
-    return actor_loss.item(), torch.stack(critic_losses).mean().item()
+    self.policy_updates += int(train_actor)
+    return actor_loss.item() if train_actor else None, torch.stack(critic_losses).mean().item()
 
   def save(self, path, step, env_order, dt):
     checkpoint = {
@@ -169,12 +191,43 @@ class Learner:
     torch.save(checkpoint, tmp)
     tmp.replace(path)
 
+  def warm_start(self, path, env_order, dt):
+    ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    if ckpt.get("format") != self.format or checkpoint_wheel_vel(ckpt):
+      raise ValueError("Warm start requires a compatible vision policy")
+    if ckpt["history"] != self.actor.history or ckpt["camera"] != self.field.camera.config.to_dict():
+      raise ValueError("Warm-start observation or camera schema differs")
+    if ckpt["env_action_order"] != list(env_order) or abs(ckpt["dt"] - dt) > 1e-8:
+      raise ValueError("Warm-start action order or control timestep differs")
+    if ckpt["config"].get("context_dim") != self.args.context_dim:
+      raise ValueError("Warm-start dynamics context differs")
+    if ckpt["config"].get("terrain_revision") != self.args.terrain_revision:
+      raise ValueError("Warm-start action scale differs")
+    self.actor.load_state_dict(ckpt["actor"])
+    self.model.load_state_dict(self.model_class.from_checkpoint(ckpt["world_model"]).state_dict())
+    return {key: ckpt[key] for key in ("step", "vision_task_contract", "terrain_state", "curriculum_state", "config")}
+
+  def load_retention_actor(self, path, env_order, dt):
+    ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    if ckpt["history"] != self.actor.history or ckpt["camera"] != self.field.camera.config.to_dict():
+      raise ValueError("Retention teacher observation or camera schema differs")
+    if ckpt["env_action_order"] != list(env_order) or abs(ckpt["dt"] - dt) > 1e-8:
+      raise ValueError("Retention teacher action order or control timestep differs")
+    if ckpt["config"].get("terrain_revision") != self.args.terrain_revision:
+      raise ValueError("Retention teacher action scale differs")
+    self.retention_actor = load_actor(ckpt, self.args.device).requires_grad_(False)
+    return {key: ckpt[key] for key in ("step", "vision_task_contract", "terrain_state", "curriculum_state", "config")}
+
   def load(self, path, env_order, dt):
     ckpt = torch.load(path, map_location=self.args.device, weights_only=True)
     if ckpt.get("vision_task_contract") != TASK_CONTRACT:
       raise ValueError("Vision terrain/collision contract differs; start a fresh run")
     if ckpt.get("format") != self.format:
       raise ValueError("Resume requires a Go2W policy checkpoint")
+    if ckpt["config"].get("platform_only", False) != getattr(self.args, "platform_only", False):
+      raise ValueError("Resume requires the same platform-only mode; use --warm-start to change it")
+    if ckpt["config"].get("platform_mixed", False) != getattr(self.args, "platform_mixed", False):
+      raise ValueError("Resume requires the same mixed-platform mode; use --warm-start to change it")
     if ckpt["env_action_order"] != list(env_order) or abs(ckpt["dt"] - dt) > 1e-8:
       raise ValueError("Checkpoint action order/control timestep differs from this environment")
     if ckpt["config"].get("context_dim") != self.args.context_dim:
@@ -232,6 +285,15 @@ def parser():
   p.add_argument("--command-curriculum-start", type=int, default=0, help="Learner iteration where the velocity schedule starts; preserve on resume")
   p.add_argument("--init-actor", default="", help="Initialize only the actor from a flat policy; dynamics/critic start fresh")
   p.add_argument("--resume", default="")
+  p.add_argument("--warm-start", default="", help="Load a vision Actor and world model into a new run")
+  platform_mode = p.add_mutually_exclusive_group()
+  platform_mode.add_argument("--platform-only", action="store_true", help="Train platform ascent only, promoting one height on success")
+  platform_mode.add_argument("--platform-mixed", action="store_true", help="Prioritize ascent while retaining other courses")
+  p.add_argument("--retention-teacher", default="", help="Frozen vision checkpoint for non-ascent action targets")
+  p.add_argument("--retention-weight", type=float, default=2., help="Non-ascent action imitation loss coefficient")
+  p.add_argument("--warm-start-platform-focus", type=float, default=0.,
+                 help="Initial fraction of ascent environments seeded at 30/35/40 cm")
+  p.add_argument("--actor-freeze", type=int, default=0, help="Freeze Actor for this many initial iterations")
   p.add_argument("--output", default="")
   p.set_defaults(terrain=True, terrain_revision=7, command_curriculum=True,
                  num_envs=64, imag_batch=64, horizon=16, wm_batch=128, wm_updates=4,
@@ -242,6 +304,19 @@ def parser():
 def main():
   p = parser()
   args = p.parse_args()
+  if args.resume and args.warm_start:
+    p.error("Choose either --resume or --warm-start")
+  if not 0. <= args.warm_start_platform_focus <= 1. or (args.warm_start_platform_focus and not args.warm_start):
+    p.error("--warm-start-platform-focus must be in [0, 1] and requires --warm-start")
+  if (args.platform_only or args.platform_mixed) and args.warm_start_platform_focus:
+    p.error("Dedicated platform modes provide their own initial height allocation")
+  if args.platform_mixed != bool(args.retention_teacher):
+    p.error("--platform-mixed and --retention-teacher must be used together")
+  if args.platform_mixed and (not (args.warm_start or args.resume)
+                              or not math.isfinite(args.retention_weight) or args.retention_weight <= 0):
+    p.error("Mixed-platform training requires --warm-start or --resume and a positive retention weight")
+  if args.actor_freeze < 0:
+    p.error("--actor-freeze must be nonnegative")
   if not args.terrain or args.terrain_revision != 7 or args.init_actor:
     p.error("Vision v1 requires terrain revision 7 and a fresh vision policy (or vision resume)")
   positive = (args.archive_size, args.critic_minibatches, args.lr_decay_iterations, args.num_steps_per_env, args.num_envs, args.iterations, args.buffer_len, args.history, args.wm_window,
@@ -270,10 +345,11 @@ def main():
     p.error("terrain-revision >=2 requires --terrain and cannot initialize a flat actor")
   if args.terrain:
     from .env import go2w_vision_env_cfg as go2w_velocity_terrain_env_cfg
-    cfg = go2w_velocity_terrain_env_cfg(history=args.history, seed=args.seed, revision=args.terrain_revision)
+    cfg = go2w_velocity_terrain_env_cfg(history=args.history, seed=args.seed, revision=args.terrain_revision,
+                                         platform_only=args.platform_only, platform_mixed=args.platform_mixed)
   else:
     cfg = go2w_velocity_flat_env_cfg(history=args.history)
-  if args.command_curriculum:
+  if args.command_curriculum and not args.platform_only:
     if not args.terrain or args.terrain_revision < 4:
       p.error("command-curriculum requires terrain revision >=4")
     from go2w_supermimic.core.command_curriculum import set_command_stage
@@ -282,13 +358,19 @@ def main():
   cfg.scene.num_envs = args.num_envs
   env = ManagerBasedRlEnv(cfg=cfg, device=args.device)
   try:
+    if args.platform_only:
+      from .platform_training import assign_platform_levels
+      assign_platform_levels(env)
     obs, _ = env.reset()
     field = None
     if args.terrain:
       from go2w_supermimic.core.terrain import TerrainField, TerrainBridge
       field = TerrainField.from_env(env)
       field.camera = env._go2w_depth_renderer
-      field.platform_origins = env.scene.terrain.terrain_origins[:, 3]
+      from .rewards import platform_origins
+      field.platform_origins = platform_origins(env.scene.terrain)
+      from .climb import ClimbCourse
+      field.climb_course = ClimbCourse(env.scene.terrain)
       from .bridge import VisionBridge
       bridge = VisionBridge(env, field)
       env._go2w_posture_bridge = bridge
@@ -297,6 +379,27 @@ def main():
       bridge = Go2WBridge(env)
     args.context_dim=bridge.context().shape[-1]
     learner = Learner(args, field)
+    warm_stage = 0
+    if args.platform_mixed:
+      from .platform_training import reserve_mixed_platform_levels
+      teacher = learner.load_retention_actor(args.retention_teacher, bridge.to_env, env.step_dt)
+      print(f"Retention teacher: iteration {teacher['step']}, weight {args.retention_weight:g}, non-ascent only", flush=True)
+    if args.warm_start:
+      from .warm_start import seed_terrain
+      source = learner.warm_start(args.warm_start, bridge.to_env, env.step_dt)
+      if args.platform_only:
+        warm_stage = int(source["curriculum_state"]["stage"])
+      else:
+        if args.platform_mixed:
+          warm_stage = seed_terrain(env, teacher, TASK_CONTRACT)
+          seed_terrain(env, source, TASK_CONTRACT)
+          reserve_mixed_platform_levels(env)
+        else:
+          warm_stage = seed_terrain(env, source, TASK_CONTRACT, args.warm_start_platform_focus)
+        set_command_stage(env.command_manager.get_term("twist").cfg, 0, stage=warm_stage)
+      obs, _ = env.reset()
+      print(f"Warm start: loaded Actor and world model from iteration {source['step']}; "
+            f"fresh Critic and replay, command stage {warm_stage}", flush=True)
     if args.init_actor:
       ckpt = torch.load(args.init_actor, map_location=args.device, weights_only=True)
       if ckpt.get("format") != POLICY_FORMAT or ckpt["history"] != args.history:
@@ -317,7 +420,7 @@ def main():
     replay = Replay(args.buffer_len, args.num_envs, args.device, FRAME_DIM * args.history,
                     context_dim=args.context_dim, terrain=args.terrain, contacts=contact_targets, courses=args.terrain_revision >= 5, collisions=args.terrain_revision >= 7)
     start = learner.load(args.resume, bridge.to_env, env.step_dt) if args.resume else 0
-    if args.command_curriculum:
+    if args.command_curriculum and not args.platform_only:
       set_command_stage(env.command_manager.get_term("twist").cfg,
                         start - args.command_curriculum_start,
                         stage=(int(learner.curriculum_state['stage']) if learner.curriculum_state else 0)
@@ -331,16 +434,19 @@ def main():
       terrain.terrain_levels.copy_(levels)
       terrain.terrain_types.copy_(types)
       terrain.env_origins.copy_(terrain.terrain_origins[levels, types])
+      if args.platform_mixed:
+        reserve_mixed_platform_levels(env)
       obs, _ = env.reset()
     if args.terrain_revision >= 5:
       from go2w_supermimic.vision.curriculum import buffers, next_stage, summary
       stats = buffers(env)
       saved = learner.curriculum_state
-      command_stage = int(saved['stage']) if saved else 0
+      command_stage = int(saved['stage']) if saved else warm_stage
       velocity_ema = saved['velocity_ema'] if saved else [1., 1., 1.]
       if saved:
         stats.copy_(saved['stats'].to(env.device))
-      set_command_stage(env.command_manager.get_term('twist').cfg, 0, stage=command_stage)
+      if not args.platform_only:
+        set_command_stage(env.command_manager.get_term('twist').cfg, 0, stage=command_stage)
     if start >= args.iterations:
       raise ValueError("iterations must exceed the resumed checkpoint step")
     if obs["actor"].shape[-1] != FRAME_DIM * args.history:
@@ -358,25 +464,31 @@ def main():
     print(f"Go2W replay storage: {sum(t.numel() * t.element_size() for t in replay.data.values()) / 2**20:.1f} MiB", flush=True)
     with (output / "metrics.jsonl").open("a") as log:
       for step in range(start, args.iterations):
+        train_actor = step >= args.actor_freeze
         for group in learner.optimizers[1].param_groups:
-          group["lr"] = actor_learning_rate(args, step)
+          group["lr"] = actor_learning_rate(args, step) if train_actor else 0.
         if args.command_curriculum and args.terrain_revision < 5:
           command_stage = set_command_stage(env.command_manager.get_term("twist").cfg,
                                              step - args.command_curriculum_start)
         for _ in range(args.num_steps_per_env):
           with torch.no_grad():
             camera_data=env._vision_camera_runtime.snapshot()
+            climb_best = env._vision_climb_best.clone()
+            climb_approach = env._vision_climb_approach[:, None].clone()
             history = obs["actor"].clone()
             state, pose, context = bridge.state(), bridge.pose(), bridge.context()
             command = env.command_manager.get_command("twist").clone()
             bias = bridge.robot.data.encoder_bias[:, bridge.legs].clone()
-            learner.actor.norm.update(history)
-            learner.critic.norm.update(learner.critic_input(state, command, context, previous, pose))
+            if train_actor:
+              learner.actor.norm.update(history)
+            learner.critic.norm.update(learner.critic_input(state, command, context, previous, pose, climb_best))
             learner.target.norm.load_state_dict(learner.critic.norm.state_dict())
             ou = 0.95 * ou + (1 - 0.95**2)**0.5 * torch.randn_like(ou)
             action = (learner.actor(history, obs["depth"]) + args.action_noise * ou).clamp(-1., 1.)
             if args.terrain_revision >= 5:
               course_types = env.scene.terrain.terrain_types.clone()
+              if args.platform_only:
+                course_types.fill_(3)  # Canonical ascent id for the replay archive.
               course_levels = env.scene.terrain.terrain_levels.clone()
               course_origins = env.scene.env_origins.clone()
             obs, real_reward, terminated, truncated, _ = env.step(bridge.env_action(action))
@@ -434,7 +546,7 @@ def main():
                                                    useful.float(), success.float()), -1)
             replay.add(state=state, action=action, previous=previous, context=context,
                        next=nxt, pose=delta, valid=valid[:, None], history=history,
-                       command=command, bias=bias, **({"world_pose": pose} if args.terrain else {}),
+                       command=command, bias=bias, climb_best=climb_best, climb_approach=climb_approach, **({"world_pose": pose} if args.terrain else {}),
                        **({"next_contacts":endpoint_contacts} if contact_targets else {}), **course_data, **camera_data)
             if valid.any():
               model_context = context if field is None else torch.cat((context, field.scan(state, pose)), -1)
@@ -444,6 +556,9 @@ def main():
             previous[~valid], ou[~valid] = 0., 0.
           learner.env_steps += 1
         wm_loss = actor_loss = critic_loss = None
+        climb_seeds = 0
+        if args.platform_mixed:
+          learner.retention_metrics = {"retention_action_mse": None, "retention_seeds": 0}
         if replay.size >= args.wm_window:
           for _ in range(args.wm_updates):
             batch = (replay.sample_world_model(args.wm_batch, args.wm_window, capacity=args.archive_size)
@@ -451,10 +566,10 @@ def main():
             wm_loss = learner.fit(batch)
           # Replay is not checkpointed; refit it during warmup after every resume.
           if step - start >= args.warmup:
-            seed = {k: v[:, 0] for k, v in replay.sample(args.imag_batch, 1).items()}
-            actor_loss, critic_loss = learner.improve(seed, constants, weights, bridge.to_env, env.step_dt)
+            seed, climb_seeds = replay.sample_imagination(args.imag_batch)
+            actor_loss, critic_loss = learner.improve(seed, constants, weights, bridge.to_env, env.step_dt, train_actor)
         if (step + 1) % args.log_interval == 0 or step + 1 == args.iterations:
-          row = dict(step=step + 1, actor_lr=learner.optimizers[1].param_groups[0]["lr"],
+          row = dict(step=step + 1, climb_imagination_seeds=climb_seeds, actor_lr=learner.optimizers[1].param_groups[0]["lr"],
                      archive_windows=0 if replay.archive is None else replay.archive.size, env_steps=learner.env_steps,
                      total_transitions=learner.env_steps * args.num_envs,
                      num_steps_per_env=args.num_steps_per_env, wm_loss=wm_loss, actor_loss=actor_loss,
@@ -464,6 +579,7 @@ def main():
                      policy_updates=learner.policy_updates,
                      skipped_updates=learner.skipped_updates, invalid_env_resets=invalid_env_resets,
                      elapsed_s=time.monotonic() - began)
+          row.update(learner.retention_metrics)
           if args.terrain_revision >= 7:
             row['nonwheel_terminations'] = nonwheel_terminations
           if str(args.device).startswith('cuda'):
@@ -478,8 +594,10 @@ def main():
             row['weighted_reward_terms'] = dict(zip(env.reward_manager.active_terms,
               (reward_totals / (interval_steps * args.num_envs)).tolist()))
             row['success_archive_windows'] = 0 if replay.success_archive is None else replay.success_archive.size
-            promoted = next_stage(command_stage, step + 1 - args.command_curriculum_start,
-                                  env._stair_stats.cpu().numpy(), velocity_ema)
+            promoted = command_stage if args.platform_only else next_stage(
+              command_stage, step + 1 - args.command_curriculum_start,
+              env._stair_stats.cpu().numpy(), velocity_ema
+            )
             row['next_command_stage'] = promoted
           if args.command_curriculum:
             ranges = env.command_manager.get_term("twist").cfg.ranges

@@ -34,12 +34,22 @@ class MixedVelocityCommand(UniformVelocityCommand):
     self.vel_command_b[env_ids] = mixed
     if self.cfg.hold_stair_command:
       self.time_left[env_ids[stairs]] = self._env.cfg.episode_length_s + 1.
-
+    if self.cfg.forward_course_kind is not None:
+      column = tuple(gen.sub_terrains).index(self.cfg.forward_course_kind)
+      ids = env_ids[self._env.scene.terrain.terrain_types[env_ids] == column]
+      self.vel_command_b[ids] = 0.
+      self.vel_command_b[ids, 0] = torch.empty(len(ids), device=self.device).uniform_(*self.cfg.forward_course_speed)
+      self.is_heading_env[ids] = False
+      self.is_standing_env[ids] = False
+      self.is_world_env[ids] = False
+      self.time_left[ids] = self._env.cfg.episode_length_s + 1.
 
 
 @dataclass(kw_only=True)
 class MixedVelocityCommandCfg(UniformVelocityCommandCfg):
   hold_stair_command: bool = False
+  forward_course_kind: str | None = None
+  forward_course_speed: tuple[float, float] = (.50, 1.00)
   traversal_kinds: tuple[str, ...] = ("up", "down")
   def build(self, env):
     return MixedVelocityCommand(self,env)

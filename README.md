@@ -62,7 +62,6 @@ Critic 在训练中估计当前状态的未来回报，输出一个标量价值�
 在已配置 mjlab、PyTorch 和 CUDA 的 Python 环境中，从项目根目录启动。例如，复杂地形 v7 训练：
 
 ```bash
-export PYTHONPATH="$PWD"
 OMP_NUM_THREADS=1 MUJOCO_GL=egl python scripts/train.py \
   --terrain --terrain-revision 7 --num-envs 4096 --iterations 40000 \
   --num-steps-per-env 1 --buffer-len 512 \
@@ -76,27 +75,106 @@ OMP_NUM_THREADS=1 MUJOCO_GL=egl python scripts/train.py \
 
 该配置需要较大显存；可按硬件调整并行环境和批量大小。恢复训练使用 `--resume <model_N.pt>`，保留原地形版本和调度配置；`--iterations` 是目标总轮数。其他参数见 `python scripts/train.py --help`。
 
+高程图 Teacher 也通过 `scripts/train.py` 启动。训练高台用 `--teacher-task platform`，训练沟壑用 `--teacher-task gap`。
+
 ## 交互演示
 
 ```bash
-export PYTHONPATH="$PWD"
-./scripts/play_gui.sh --checkpoint logs/go2w_terrain_v7_15000/model_15000.pt \
+python scripts/play_gui.py --model logs/go2w_terrain_v7_20000/model_20000.pt \
   --terrain-kind flat --device cuda:0
 ```
 
 在浏览器打开终端输出的地址。默认从 `http://127.0.0.1:8765/` 开始，端口占用时自动尝试下一个。WASD 或方向键控制移动，Q/E 转向，空格停止；鼠标控制视角，界面中可切换地形与难度。按 `Ctrl+C` 退出。
 
+回放高台 Teacher 时，用同一个入口指定对应的 PT 权重，并加 `--terrain-kind platform`。
+
 ## 深度视觉任务
 
-视觉任务与上面的盲走任务使用独立入口和模型格式。视觉 Actor 除了本体观测历史，还接收默认 32 × 18 的深度图，经过卷积编码后输出动作。默认相机安装参数尚未针对实物标定。
+视觉 Actor 输入 **245 维本体观测历史**和 **32 × 18 深度图**，输出 16 维动作。世界模型根据机器人状态、动作、物理参数和地形扫描预测下一步状态、位姿与接触。在想象轨迹中，相机渲染器用预测位姿和场景几何生成下一张深度图，再交给 Actor 选动作。默认相机安装参数尚未针对实物标定。
+
+### 从零训练
+
+以下命令在已配置 MJLab、PyTorch 和 CUDA 的环境里，从项目根目录执行。当前视觉地形包含平地、上下楼梯、上下高台、斜坡和碎石。楼梯最高 25 cm，高台从 10 cm 到 60 cm，每档相差 5 cm，斜坡最高 20°。
 
 ```bash
-export PYTHONPATH="$PWD"
-./scripts/train_vision.sh --help
-./scripts/play_vision_gui.sh --checkpoint /path/to/vision_model.pt --device cuda:0
+python scripts/train_vision.py \
+  --num-envs 4096 --iterations 40000 \
+  --wm-batch 2048 --wm-window 8 --wm-updates 4 \
+  --imag-batch 1024 --horizon 16 --warmup 300 \
+  --prioritized-replay --save-interval 500 \
+  --output logs/go2w_vision/vision-from-scratch
 ```
 
-视觉演示需要视觉模型检查点，不能直接使用盲走模型；界面支持 WASD、方向键及端口自动切换。可用 `GO2W_VISION_PYTHON` 指定 Python 解释器。
+4096 并行需要较大的显存。可按机器配置调整 `--num-envs`、`--wm-batch` 和 `--imag-batch`。完整参数见 `python scripts/train_vision.py --help`。
+
+### 二次训练
+
+用 `--warm-start` 从已有视觉 PT 导入 **Actor 和世界模型**。新任务从第 0 轮计数，重新初始化 Critic、优化器和回放缓冲，并按当前地形课程迁移可用的难度等级。源模型的相机配置、观测历史和动作接口需要兼容。
+
+下面是从 `vision-2/model_6000.pt` 启动 `vision-3` 所用的训练配置。前 250 轮冻结 Actor，并将四分之一的上高台环境初始化在 30、35 或 40 cm。
+
+```bash
+python scripts/train_vision.py \
+  --warm-start logs/go2w_vision/vision-2/model_6000.pt \
+  --warm-start-platform-focus 0.25 \
+  --num-envs 4096 --iterations 8000 \
+  --wm-batch 2048 --wm-window 8 --wm-updates 4 \
+  --imag-batch 1024 --horizon 16 --warmup 150 \
+  --actor-freeze 250 --actor-schedule-start 250 --actor-ramp-iterations 300 \
+  --actor-lr-scale 0.1 --actor-hold-iterations 2500 \
+  --lr-decay-iterations 5000 --lr-final-frac 0.2 \
+  --prioritized-replay --save-interval 500 \
+  --output logs/go2w_vision/vision-finetune
+```
+
+单独提高上高台能力时，可用 `--platform-only` 从视觉权重开新任务，并去掉 `--warm-start-platform-focus`。专训从 30、35 和 40 cm 分配起始环境，通过后逐档升到最高 60 cm。
+
+### 混合训练
+
+`--platform-mixed` 给上高台、平地和其他地形分别分配约 **60%、20%、20%** 的环境。其他地形包括上下楼梯、下高台、斜坡和碎石。上高台使用 0.5–1.0 m/s 的直行指令，并在 35 和 40 cm 各固定保留约 15% 的上高台环境，其余上高台环境通过后逐档升级。
+
+- `--warm-start` 用高台专训的视觉 checkpoint 初始化 Actor 和世界模型。
+- `--retention-teacher` 用冻结的视觉 Actor，在非上高台的回放样本上提供动作参照。上高台样本的 Actor 更新使用世界模型的想象回报。模仿损失权重由 `--retention-weight` 设置。
+
+下例使用本地保留的高台专训 `model_3500.pt` 开新任务。最终混合任务当时用同一专训的 `model_4000.pt` 起步，后来从混合任务的 `model_1500.pt` 续训得到最终 `model_2500.pt`。 [视觉模型索引](logs/go2w_vision/视觉模型索引.md)
+
+```bash
+python scripts/train_vision.py \
+  --platform-mixed \
+  --warm-start logs/go2w_vision/platform-treacher/model_3500.pt \
+  --retention-teacher logs/go2w_vision/vision-3/model_7500.pt --retention-weight 2 \
+  --num-envs 4096 --iterations 8000 \
+  --wm-batch 2048 --wm-window 8 --wm-updates 4 \
+  --imag-batch 1024 --horizon 16 --warmup 150 \
+  --actor-freeze 250 --actor-schedule-start 250 --actor-ramp-iterations 300 \
+  --actor-lr-scale 0.1 --actor-hold-iterations 2500 \
+  --lr-decay-iterations 5000 --lr-final-frac 0.2 \
+  --prioritized-replay --save-interval 500 \
+  --output logs/go2w_vision/vision-mixed
+```
+
+
+### 视觉模型回放
+
+在 MJLab 的浏览器界面查看最终 PT 模型。下例选择 40 cm 高台，地形和高度也可在界面切换。
+
+```bash
+python scripts/play_vision_gui.py \
+  --model logs/go2w_vision/vision-finally/model_2500.pt \
+  --terrain-kind platform --terrain-level 6
+```
+
+同一个入口也可以用 `--onnx` 指定视觉 ONNX 模型。`--device cpu` 可用 CPU 回放。
+
+## ONNX 导出与 sim2sim
+
+```bash
+python scripts/export_onnx.py --model logs/go2w_vision/vision-finally/model_2500.pt
+python scripts/onnx/play_vision_gui.py \
+  --onnx logs/go2w_vision/vision-finally/model_2500.onnx --gui
+```
+
+导出会在 PT 旁生成 ONNX 和 JSON 配置，回放时两个文件需放在同一目录。原生 MuJoCo sim2sim 用 `scripts/onnx/play_vision_gui.py` 回放视觉模型，用 `scripts/onnx/play_blind_gui.py` 回放盲狗模型。
 
 ## 代码结构
 
@@ -110,4 +188,3 @@ scripts/     # 训练与演示入口
 assert/      # 演示视频
 ```
 
-项目目前在仿真中验证。算法基于 [Go2-SuperMimic](https://github.com/Zhengtianjin/go2-supermimic)，仿真使用 [mjlab](https://github.com/mujocolab/mjlab)，Go2W 资产来自 `unitree_rl_mjlab`。

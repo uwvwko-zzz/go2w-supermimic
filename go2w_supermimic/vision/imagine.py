@@ -99,12 +99,13 @@ def discounted_objective(rewards, continuation, terminal_value, gamma=.99):
 def make_imagined_step(model, actor, constants, weights, env_action_order,
                        dt=.02, noise=True, field=None):
   """Pure single-step graph, shared by eager and compiled execution."""
-  def step(state, previous, history, pose, scan, command, context, bias, camera_fifo, camera_image, camera_clock, camera_params):
+  def step(state, previous, history, pose, scan, command, context, bias, camera_fifo, camera_image, camera_clock, camera_params, climb_course, climb_best):
     action = actor(history, camera_image)
     model_context = context if field is None else torch.cat((context, scan), -1)
     collision_prob = None
+    contacts = None
     if constants.get('nonwheel_collision', False):
-      nxt, delta, _, collision_logit = model.forward_all(state, action, previous, model_context)
+      nxt, delta, contacts, collision_logit = model.forward_all(state, action, previous, model_context)
       collision_prob = collision_logit.squeeze(-1).sigmoid()
     else:
       nxt, delta = model(state, action, previous, model_context)
@@ -137,6 +138,18 @@ def make_imagined_step(model, actor, constants, weights, env_action_order,
       terms["platform_retreat"] = platform_retreat_cost(
         pose, nxt[:, LIN_VEL], command, field.platform_origins
       )
+    if "climb_progress" in weights:
+      from .climb import climb_increment, climb_progress, imagined_wheels
+      centres, extent_x, extent_z = imagined_wheels(nxt, pose, field, constants["default_q"])
+      height = nxt[:, 0] + field.sample(pose[:, :2])
+      best, relief = climb_progress(
+        climb_course, pose, centres, extent_x, extent_z, contacts[:, :4].sigmoid(), command,
+        climb_best, height, nxt[:, GRAVITY], constants["upright_std"]
+      )
+      if "ascent_pitch_relief" in weights:
+        terms["ascent_pitch_relief"] = relief
+      terms["climb_progress"] = climb_increment(best, climb_best) / dt
+      climb_best = best
     reward = dt * sum(weights[name] * value for name, value in terms.items())
     latest = frame(nxt, action[:, env_action_order], command, bias, noise=noise)
     history = push_history(history, latest, actor.history)
@@ -147,7 +160,7 @@ def make_imagined_step(model, actor, constants, weights, env_action_order,
     camera_pose=torch.cat((pose[:,:2],z[:,None],state_rotation(nxt,pose).flatten(1)),-1)
     camera_fifo,camera_image,camera_clock=transport(field.camera,camera_pose,camera_fifo,camera_image,camera_clock,camera_params,noise)
     context=torch.cat((context[:,:-7],pose[:,2:3].cos(),pose[:,2:3].sin(),advance_push(context[:,-5:])), -1)
-    return nxt, action, history, pose, next_scan, reward, cont, context, camera_fifo, camera_image, camera_clock
+    return nxt, action, history, pose, next_scan, reward, cont, context, camera_fifo, camera_image, camera_clock, climb_best
   return step
 
 
@@ -166,9 +179,13 @@ def rollout(model, actor, target_critic, seed, constants, weights, env_action_or
   camera_image=seed['camera_image'].float().reshape(-1,1,field.camera.config.height,field.camera.config.width)/255.
   camera_clock=seed['camera_clock'].squeeze(-1)
   camera_params=seed['camera_params']
+  climb_course = field.climb_course.at(pose) if 'climb_progress' in weights else None
+  climb_best = seed.get('climb_best')
   def value_input(s, prev, scan):
     base = critic_input(s, command, context, prev)
-    return base if field is None else torch.cat((base, scan), -1)
+    if field is not None:
+      base = torch.cat((base, scan), -1)
+    return base if climb_best is None else torch.cat((base, climb_best), -1)
   if step_fn is None:
     step_fn = make_imagined_step(model, actor, constants, weights, env_action_order,
                                  dt, noise, field)
@@ -176,8 +193,8 @@ def rollout(model, actor, target_critic, seed, constants, weights, env_action_or
   scan = None if field is None else field.scan(state, pose)
   for _ in range(horizon):
     inputs.append(value_input(state, previous, scan).detach())
-    state, previous, history, pose, scan, reward, cont, context, camera_fifo, camera_image, camera_clock = step_fn(
-      state, previous, history, pose, scan, command, context, bias, camera_fifo, camera_image, camera_clock, camera_params)
+    state, previous, history, pose, scan, reward, cont, context, camera_fifo, camera_image, camera_clock, climb_best = step_fn(
+      state, previous, history, pose, scan, command, context, bias, camera_fifo, camera_image, camera_clock, camera_params, climb_course, climb_best)
     rewards.append(reward)
     continuations.append(cont)
     next_inputs.append(value_input(state, previous, scan).detach())

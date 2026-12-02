@@ -7,8 +7,10 @@ from dataclasses import dataclass, field
 import math
 import os
 from pathlib import Path
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 DEFAULT_CHECKPOINT = ROOT / "checkpoints/go2w_flat_40000/model_40000.pt"
 
 
@@ -101,6 +103,7 @@ def main():
     if not math.isfinite(value) or not 0 < value <= maximum:
       p.error(f"{name} must be in (0, {maximum}] to stay within the training command range")
   backend = configure_rendering(args.headless, args.gl_backend)
+  os.environ.setdefault("OMP_NUM_THREADS", "1")
 
   import torch
   from mjlab.envs import ManagerBasedRlEnv

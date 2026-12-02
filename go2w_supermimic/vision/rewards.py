@@ -20,10 +20,15 @@ def platform_retreat_cost(pose, velocity, command, platform_origins):
   return near_face * in_lane * (heading_cost + retreat)
 
 
+def platform_origins(terrain):
+  names = tuple(terrain.cfg.terrain_generator.sub_terrains)
+  return terrain.terrain_origins[:, names.index("platform")]
+
+
 def env_platform_retreat_cost(env):
   robot = env.scene["robot"].data
   pose = torch.cat((robot.root_link_pos_w[:, :2], robot.heading_w[:, None]), dim=1)
   command = env.command_manager.get_command("twist")
   return platform_retreat_cost(
-    pose, robot.root_link_lin_vel_b, command, env.scene.terrain.terrain_origins[:, 3]
+    pose, robot.root_link_lin_vel_b, command, platform_origins(env.scene.terrain)
   )
