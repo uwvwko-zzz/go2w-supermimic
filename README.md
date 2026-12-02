@@ -4,7 +4,8 @@
 
 ## 演示视频
 
-https://github.com/user-attachments/assets/46d40ebe-21ee-4124-b646-20ba3c0927c9
+- [盲狗演示](https://www.bilibili.com/video/BV1SjxE6eE6c/)
+- [深度图演示](https://www.bilibili.com/video/BV1Bi1kzmEr2/)
 
 ## 世界模型
 
